@@ -20,9 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -48,12 +46,22 @@ func git(root string, args ...string) (string, error) {
 // A source archive or a machine without Git can still use the file modes on disk.
 func indexedBinExecutables(root string) (map[string]bool, error) {
 	executable := make(map[string]bool)
-	out, err := command(root, "git", "ls-files", "--stage", "-z", "--", "bin")
+	cmd := exec.Command("git", "ls-files", "--stage", "-z", "--", "bin")
+	cmd.Dir = root
+	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		if errors.Is(err, exec.ErrNotFound) || !hasGitDirectory(root) {
+		// Let Git resolve links and junctions. Discovery stops at the root
+		// or a mount point. A refused checkout also exits 128, but with a
+		// different diagnostic that must reach the caller.
+		var exit *exec.ExitError
+		if errors.Is(err, exec.ErrNotFound) || (errors.As(err, &exit) && exit.ExitCode() == 128 &&
+			regexp.MustCompile(`(?m)^fatal: not a git repository \(or any `).Match(stderr.Bytes())) {
 			return executable, nil
 		}
-		return nil, err
+		return nil, fmt.Errorf("git ls-files: %w: %s", err, bytes.TrimSpace(stderr.Bytes()))
 	}
 	// Records are "mode object stage<TAB>path<NUL>". Only use stage zero,
 	// never one side of an unresolved merge.
@@ -64,35 +72,6 @@ func indexedBinExecutables(root string) (map[string]bool, error) {
 		}
 	}
 	return executable, nil
-}
-
-// Git reports the same exit code outside a repository and when it refuses
-// a checkout. Look for a .git directory or file, including above a plugin
-// subdirectory, without depending on the language of Git's diagnostics.
-func hasGitDirectory(root string) bool {
-	if os.Getenv("GIT_DIR") != "" {
-		return true
-	}
-	dir, err := filepath.Abs(root)
-	if err != nil {
-		return true // preserve the Git error if we can't rule out a checkout
-	}
-	// Git enters the source directory before walking its parents. Follow
-	// symlinks and Windows junctions so we search the same ancestors.
-	dir, err = filepath.EvalSymlinks(dir)
-	if err != nil {
-		return true
-	}
-	for {
-		if _, err := os.Lstat(filepath.Join(dir, ".git")); !errors.Is(err, os.ErrNotExist) {
-			return true
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return false
-		}
-		dir = parent
-	}
 }
 
 func hasTag(root, ref string) (bool, error) {
