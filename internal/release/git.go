@@ -178,7 +178,9 @@ func Prepare(request Request) (*Snapshot, error) {
 			if len(fields) != 2 || fields[1] != source || changed != "metadata.lua" {
 				return nil, fmt.Errorf("tag v%s already belongs to different source; choose a new version", request.Version)
 			}
-			original, err := os.ReadFile(filepath.Join(request.Root, "metadata.lua"))
+			// Compare both blobs as committed. The checkout may have
+			// different line endings because of core.autocrlf.
+			original, err := command(request.Root, "git", "show", source+":metadata.lua")
 			if err != nil {
 				return nil, err
 			}
