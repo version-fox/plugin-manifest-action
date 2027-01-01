@@ -234,11 +234,11 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 	if !repositoryName.MatchString(repository) {
 		return nil, fmt.Errorf("invalid owner/repository: %q", repository)
 	}
-	// Resolve the source directory itself: WalkDir does not descend into a
-	// symbolic link at its root. Links within the package are still rejected.
-	root, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return nil, fmt.Errorf("resolve plugin source: %w", err)
+	// Resolve source links when possible (including chained symlinks).
+	// Windows junction paths may be accessible even when resolution fails.
+	// Metadata validation and the walk below still require an accessible source.
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
 	}
 	metadata, err := ReadMetadata(root)
 	if err != nil {
@@ -261,15 +261,12 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 		}
 	}
 	var files []string
-	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+	// Stat the source root through DirFS without following links encountered
+	// within the runtime files. The callback receives slash-separated paths.
+	err = fs.WalkDir(os.DirFS(root), ".", func(rel string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
 		if rel == "." {
 			return nil
 		}
@@ -293,8 +290,8 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 		return nil, err
 	}
 	// Metadata and hook validation above follows directory links. Ensure the
-	// actual archive will contain those files even if the filesystem walker
-	// cannot descend into the source (for example, some Windows junctions).
+	// actual archive will contain their exact names, even on case-insensitive
+	// filesystems where a differently cased hook could pass validation.
 	for _, name := range []string{"metadata.lua", "hooks/available.lua", "hooks/pre_install.lua", "hooks/env_keys.lua"} {
 		if !slices.Contains(files, name) {
 			return nil, fmt.Errorf("required runtime file %s is missing from package", name)

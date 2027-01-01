@@ -136,13 +136,61 @@ func TestValidationRejectsBrokenPlugin(t *testing.T) {
 	}
 }
 
+func TestBuildRejectsCaseVariantHooks(t *testing.T) {
+	root := fixture(t)
+	// Rename through a distinct intermediate name: case-only renames are
+	// not guaranteed to update the stored spelling on every filesystem.
+	hooks := filepath.Join(root, "hooks")
+	temporary := filepath.Join(root, "hook-rename")
+	if err := os.Rename(hooks, temporary); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(temporary, filepath.Join(root, "Hooks")); err != nil {
+		t.Fatal(err)
+	}
+	// On a case-insensitive filesystem the initial hook stat succeeds, so
+	// this exercises the archive's exact-name guard. On a case-sensitive
+	// filesystem the earlier required-hook check must reject it instead.
+	want := "required runtime file hooks/available.lua is missing from package"
+	if _, err := os.Stat(filepath.Join(hooks, "available.lua")); os.IsNotExist(err) {
+		want = "required hook hooks/available.lua is missing"
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "dist")
+	if _, err := Build(root, out, "version-fox/vfox-example", ""); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("expected %q, got %v", want, err)
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatalf("invalid source created output directory: %v", err)
+	}
+}
+
 func TestBuildThroughLinkedSource(t *testing.T) {
 	root := fixture(t)
-	link := filepath.Join(t.TempDir(), "plugin-link")
+	dir := t.TempDir()
+	link := filepath.Join(dir, "plugin-link")
 	if err := os.Symlink(root, link); err != nil {
 		t.Fatal(err)
 	}
-	actual, err := Build(link, t.TempDir(), "version-fox/vfox-example", "")
+	chain := filepath.Join(dir, "chain")
+	if err := os.Symlink(link, chain); err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(dir, "parent-link")
+	if err := os.Symlink(filepath.Dir(root), parent); err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []string{link, chain, filepath.Join(parent, filepath.Base(root))} {
+		t.Run(filepath.Base(source), func(t *testing.T) {
+			assertSamePluginBundle(t, source, root)
+		})
+	}
+}
+
+func assertSamePluginBundle(t *testing.T, source, root string) {
+	t.Helper()
+	actual, err := Build(source, t.TempDir(), "version-fox/vfox-example", "")
 	if err != nil {
 		t.Fatal(err)
 	}
