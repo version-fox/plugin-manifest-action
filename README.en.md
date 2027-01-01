@@ -63,8 +63,10 @@ automatically. Dependabot is not required for callers following `@v1`.
   `bin/`. Other root files are excluded. Symlinks are rejected.
 - ZIP ordering, timestamps, and permissions are normalized. Executable helpers
   under `bin/` keep their execute bit if set on disk or in the Git index.
-  This preserves executable helpers in Windows checkouts. Without Git, only
-  the mode on disk is available. Manifests include the ZIP's SHA-256.
+  This preserves executable helpers in Windows checkouts. Unmerged files,
+  unpacked sources and machines without Git use the mode on disk. If Git
+  cannot read a checkout's index, packaging fails with the Git error.
+  Manifests include the ZIP's SHA-256.
 - Checks load metadata and validate Lua syntax and required hooks. They do not
   execute lifecycle hooks or install SDKs, and do not replace behavior tests.
 

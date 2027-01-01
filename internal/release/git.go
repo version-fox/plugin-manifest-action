@@ -46,11 +46,14 @@ func git(root string, args ...string) (string, error) {
 
 // indexedBinExecutables recovers the execute bit missing from Windows checkouts.
 // A source archive or a machine without Git can still use the file modes on disk.
-func indexedBinExecutables(root string) map[string]bool {
+func indexedBinExecutables(root string) (map[string]bool, error) {
 	executable := make(map[string]bool)
 	out, err := command(root, "git", "ls-files", "--stage", "-z", "--", "bin")
 	if err != nil {
-		return executable
+		if errors.Is(err, exec.ErrNotFound) || !hasGitDirectory(root) {
+			return executable, nil
+		}
+		return nil, err
 	}
 	// Records are "mode object stage<TAB>path<NUL>". Only use stage zero,
 	// never one side of an unresolved merge.
@@ -60,7 +63,30 @@ func indexedBinExecutables(root string) map[string]bool {
 			executable[path] = true
 		}
 	}
-	return executable
+	return executable, nil
+}
+
+// Git reports the same exit code outside a repository and when it refuses
+// a checkout. Look for a .git directory or file, including above a plugin
+// subdirectory, without depending on the language of Git's diagnostics.
+func hasGitDirectory(root string) bool {
+	if os.Getenv("GIT_DIR") != "" {
+		return true
+	}
+	dir, err := filepath.Abs(root)
+	if err != nil {
+		return true // preserve the Git error if we can't rule out a checkout
+	}
+	for {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); !errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		dir = parent
+	}
 }
 
 func hasTag(root, ref string) (bool, error) {

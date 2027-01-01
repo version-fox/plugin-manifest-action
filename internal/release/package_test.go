@@ -23,6 +23,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -175,17 +176,22 @@ func TestStableVersionValidation(t *testing.T) {
 	}
 }
 
-func TestBuildWithoutGitUsesFileMode(t *testing.T) {
+func helperFixture(t *testing.T, mode os.FileMode) string {
+	t.Helper()
 	root := fixture(t)
-	t.Setenv("PATH", t.TempDir())
 	path := filepath.Join(root, "bin", "helper")
 	if err := os.Mkdir(filepath.Dir(path), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte("helper"), 0755); err != nil {
+	if err := os.WriteFile(path, []byte("helper"), mode); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Stat(path)
+	return root
+}
+
+func checkDiskMode(t *testing.T, root string) {
+	t.Helper()
+	info, err := os.Stat(filepath.Join(root, "bin", "helper"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,6 +217,46 @@ func TestBuildWithoutGitUsesFileMode(t *testing.T) {
 	}
 }
 
+func TestBuildWithoutGitUsesFileMode(t *testing.T) {
+	root := helperFixture(t, 0755)
+	testGit(t, root, "init")
+	t.Setenv("PATH", t.TempDir())
+	checkDiskMode(t, root)
+}
+
+func TestBuildOutsideCheckoutUsesFileMode(t *testing.T) {
+	checkDiskMode(t, helperFixture(t, 0755))
+}
+
+func TestBuildIgnoresUnmergedExecutableStages(t *testing.T) {
+	root := helperFixture(t, 0644)
+	testGit(t, root, "init")
+	oid := testGit(t, root, "hash-object", "-w", "--", "bin/helper")
+	// Install only conflict stages. None of them is a resolved mode.
+	cmd := exec.Command("git", "update-index", "--index-info")
+	cmd.Dir = root
+	cmd.Stdin = strings.NewReader(
+		"100755 " + oid + " 1\tbin/helper\n" +
+			"100755 " + oid + " 2\tbin/helper\n" +
+			"100755 " + oid + " 3\tbin/helper\n")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git update-index: %v: %s", err, out)
+	}
+	checkDiskMode(t, root)
+}
+
+func TestBuildReportsUnreadableIndex(t *testing.T) {
+	root := helperFixture(t, 0644)
+	testGit(t, root, "init")
+	if err := os.WriteFile(filepath.Join(root, ".git", "index"), []byte("invalid index"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Build(root, t.TempDir(), "version-fox/vfox-example", "1.0.0")
+	if err == nil || !strings.Contains(err.Error(), "git ls-files") {
+		t.Fatalf("expected git ls-files failure, got %v", err)
+	}
+}
+
 func TestBuildIncludesRuntimeBinaries(t *testing.T) {
 	root := fixture(t)
 	installer := []byte("#!/bin/sh\nexit 0\n")
@@ -227,8 +273,8 @@ func TestBuildIncludesRuntimeBinaries(t *testing.T) {
 	// A Windows checkout has no execute bits on disk. Only the index
 	// distinguishes the installer from an ordinary binary.
 	testGit(t, root, "init")
-	testGit(t, root, "add", "--chmod=+x", "--", "bin/install")
-	testGit(t, root, "add", "--chmod=-x", "--", "bin/WiX/dark.exe")
+	testGit(t, root, "add", "-f", "--chmod=+x", "--", "bin/install")
+	testGit(t, root, "add", "-f", "--chmod=-x", "--", "bin/WiX/dark.exe")
 	bundle, err := Build(root, t.TempDir(), "version-fox/vfox-example", "1.0.0")
 	if err != nil {
 		t.Fatal(err)

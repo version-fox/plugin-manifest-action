@@ -318,7 +318,10 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 				return nil, err
 			}
 			if indexed == nil {
-				indexed = indexedBinExecutables(root)
+				indexed, err = indexedBinExecutables(root)
+				if err != nil {
+					return nil, err
+				}
 			}
 			if info.Mode().Perm()&0111 != 0 || indexed[name] {
 				header.SetMode(0755)

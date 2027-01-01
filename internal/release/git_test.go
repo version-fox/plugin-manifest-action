@@ -36,6 +36,8 @@ func gitFixture(t *testing.T) (string, string, string) {
 	root := fixture(t)
 	remote := filepath.Join(t.TempDir(), "remote.git")
 	testGit(t, root, "init", "-b", "main")
+	// Keep the fixture's LF bytes stable across checkouts.
+	testGit(t, root, "config", "core.autocrlf", "false")
 	testGit(t, root, "config", "user.name", "Test")
 	testGit(t, root, "config", "user.email", "test@example.com")
 	testGit(t, root, "add", ".")
