@@ -158,6 +158,11 @@ VFOX_TEST_GITHUB_REPOSITORY=version-fox/vfox-nodejs \
 根目录 [action.yml](action.yml) 保持原实现，兼容仍使用
 `uses: version-fox/plugin-manifest-action@main` 的现有仓库。
 它不会自动获得新版 workflow 的版本更新、确定性打包和重试保证。
+
+打标签前，请将 `metadata.lua` 中的 `PLUGIN.version` 设为与 `version` 输入相同的值
+（例如，标签为 `v1.2.3` 时，两者都应为 `1.2.3`）。原有 Action 不会检查两者是否一致。
+生成 `manifest.json` 时，`version` 取自 `PLUGIN.version`，而 `downloadUrl` 根据输入值生成。
+
 本次迁移通过上面的 reusable workflow 使用新实现，避免改变未迁移仓库的行为。
 
 ## 许可证

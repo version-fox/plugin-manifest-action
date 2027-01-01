@@ -115,6 +115,12 @@ The root [action.yml](action.yml), used through
 `uses: version-fox/plugin-manifest-action@main`, retains its old implementation for
 compatibility. It still uses Lua/LuaRocks and does not automatically gain the new
 workflow's version commits, deterministic packaging, or retry guarantees.
+
+Before tagging, set `PLUGIN.version` in `metadata.lua` to the same value as the
+`version` input (for example, `1.2.3` for tag `v1.2.3`). The legacy Action
+doesn't check that they match. In `manifest.json` it takes `version` from
+`PLUGIN.version` but builds `downloadUrl` from the input.
+
 Migrate to the reusable workflow example to use the new implementation. Changing
 only the version suffix on the root Action does not perform this migration.
 
