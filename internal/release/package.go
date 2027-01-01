@@ -28,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -233,6 +234,12 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 	if !repositoryName.MatchString(repository) {
 		return nil, fmt.Errorf("invalid owner/repository: %q", repository)
 	}
+	// Resolve the source directory itself: WalkDir does not descend into a
+	// symbolic link at its root. Links within the package are still rejected.
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, fmt.Errorf("resolve plugin source: %w", err)
+	}
 	metadata, err := ReadMetadata(root)
 	if err != nil {
 		return nil, err
@@ -284,6 +291,14 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 	})
 	if err != nil {
 		return nil, err
+	}
+	// Metadata and hook validation above follows directory links. Ensure the
+	// actual archive will contain those files even if the filesystem walker
+	// cannot descend into the source (for example, some Windows junctions).
+	for _, name := range []string{"metadata.lua", "hooks/available.lua", "hooks/pre_install.lua", "hooks/env_keys.lua"} {
+		if !slices.Contains(files, name) {
+			return nil, fmt.Errorf("required runtime file %s is missing from package", name)
+		}
 	}
 	sort.Strings(files)
 	state := lua.NewState()

@@ -136,6 +136,54 @@ func TestValidationRejectsBrokenPlugin(t *testing.T) {
 	}
 }
 
+func TestBuildThroughLinkedSource(t *testing.T) {
+	root := fixture(t)
+	link := filepath.Join(t.TempDir(), "plugin-link")
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	actual, err := Build(link, t.TempDir(), "version-fox/vfox-example", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected, err := Build(root, t.TempDir(), "version-fox/vfox-example", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range [][2]string{{actual.Archive, expected.Archive}, {actual.Manifest, expected.Manifest}} {
+		a, err := os.ReadFile(pair[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(pair[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(a, b) {
+			t.Errorf("linked source changed %s", filepath.Base(pair[0]))
+		}
+	}
+}
+
+func TestBuildThroughLinkedSourceStillRejectsRuntimeLink(t *testing.T) {
+	root := fixture(t)
+	link := filepath.Join(t.TempDir(), "plugin-link")
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "metadata.lua"), filepath.Join(root, "lib/link.lua")); err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if _, err := Build(link, out, "version-fox/vfox-example", ""); err == nil {
+		t.Fatal("runtime symlink accepted through linked source")
+	}
+	entries, err := os.ReadDir(out)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("invalid source produced artifacts: %v, %v", entries, err)
+	}
+}
+
 func TestBuildRejectsSymlink(t *testing.T) {
 	root := fixture(t)
 	if err := os.Symlink(filepath.Join(root, "metadata.lua"), filepath.Join(root, "lib/link.lua")); err != nil {
