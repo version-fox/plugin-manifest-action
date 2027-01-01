@@ -19,6 +19,9 @@ package release
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -131,5 +134,142 @@ func TestAtomicPushRejectsAdvancedBranchWithoutTag(t *testing.T) {
 	}
 	if tag := testGit(t, root, "ls-remote", "origin", "refs/tags/v1.0.1"); tag != "" {
 		t.Fatal("failed atomic push still published the tag")
+	}
+}
+
+// stageSymlink records a symlink in the index and leaves the file that Git writes
+// for it when core.symlinks is false. name is relative to the repository root.
+func stageSymlink(t *testing.T, repo, name, target string) {
+	t.Helper()
+	path := filepath.Join(repo, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(target), 0644); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, repo, "config", "core.symlinks", "false")
+	blob := testGit(t, repo, "hash-object", "-w", "--no-filters", "--", name)
+	testGit(t, repo, "update-index", "--add", "--cacheinfo", "120000,"+blob+","+name)
+}
+
+func requireSymlinkError(t *testing.T, root, name string) {
+	t.Helper()
+	_, err := Build(root, t.TempDir(), "owner/example", "")
+	if err == nil || !strings.Contains(err.Error(), strconv.Quote(name)+" is a symlink") {
+		t.Fatalf("expected committed symlink %q to be rejected, got %v", name, err)
+	}
+}
+
+func TestBuildRejectsCommittedSymlinks(t *testing.T) {
+	names := []string{"metadata.lua", "LICENSE", "LICENSE.md", "LICENSE.txt", "hooks/data.txt", "lib/data.json", "bin/tool", "bin"}
+	if runtime.GOOS != "windows" {
+		names = append(names, "lib/tab\tand\nnewline ")
+	}
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			root, _, _ := gitFixture(t)
+			stageSymlink(t, root, name, "../shared/target")
+			testGit(t, root, "commit", "-m", "Add symlink")
+			if status := testGit(t, root, "status", "--porcelain"); status != "" {
+				t.Fatalf("checkout is not clean: %s", status)
+			}
+			requireSymlinkError(t, root, name)
+		})
+	}
+}
+
+func TestBuildIgnoresSymlinksOutsidePackage(t *testing.T) {
+	root, _, _ := gitFixture(t)
+	for _, name := range []string{"README.md", "docs/guide.md", "library/data.json", "hooks.txt"} {
+		stageSymlink(t, root, name, "../shared/target")
+	}
+	if _, err := Build(root, t.TempDir(), "owner/example", ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBuildChecksOnlyItsOwnSubdirectory(t *testing.T) {
+	repo := t.TempDir()
+	plugin := filepath.Join(repo, "plugins", "example")
+	if err := os.CopyFS(plugin, os.DirFS(fixture(t))); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, repo, "init", "-b", "main")
+	testGit(t, repo, "add", ".")
+	stageSymlink(t, repo, "lib/data.json", "../shared/target")
+	stageSymlink(t, repo, "plugins/other/lib/data.json", "../shared/target")
+	if _, err := Build(plugin, t.TempDir(), "owner/example", ""); err != nil {
+		t.Fatal(err)
+	}
+	stageSymlink(t, repo, "plugins/example/lib/data.json", "../shared/target")
+	requireSymlinkError(t, plugin, "lib/data.json")
+}
+
+func TestBuildRejectsCommittedSymlinkInWorktree(t *testing.T) {
+	root, _, _ := gitFixture(t)
+	stageSymlink(t, root, "lib/link.json", "data.json")
+	testGit(t, root, "commit", "-m", "Add symlink")
+	worktree := filepath.Join(t.TempDir(), "worktree")
+	testGit(t, root, "worktree", "add", "--detach", worktree)
+	info, err := os.Lstat(filepath.Join(worktree, "lib/link.json"))
+	if err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("expected Git to write an ordinary file, got %v, %v", info, err)
+	}
+	requireSymlinkError(t, worktree, "lib/link.json")
+}
+
+func TestBuildReportsUnreadableRepository(t *testing.T) {
+	root := fixture(t)
+	if err := os.WriteFile(filepath.Join(root, ".git"), []byte("gitdir: missing\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Build(root, t.TempDir(), "owner/example", "")
+	if err == nil || !strings.Contains(err.Error(), "read Git index") {
+		t.Fatalf("expected an unreadable repository to fail, got %v", err)
+	}
+}
+
+func TestBuildWithoutGit(t *testing.T) {
+	t.Setenv("PATH", "")
+	if _, err := Build(fixture(t), t.TempDir(), "owner/example", ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Git does not search every parent, for example not across a mount point. A ceiling
+// stops it in the same way without needing a mount.
+func TestBuildIgnoresRepositoryBeyondGitDiscovery(t *testing.T) {
+	parent := t.TempDir()
+	source := filepath.Join(parent, "source")
+	if err := os.CopyFS(source, os.DirFS(fixture(t))); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, parent, "init", "-b", "main")
+	stageSymlink(t, parent, "source/lib/data.json", "../shared/target")
+	t.Setenv("GIT_CEILING_DIRECTORIES", parent)
+	if _, err := Build(source, t.TempDir(), "owner/example", ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBuildReportsEmptyGitDirectory(t *testing.T) {
+	root := fixture(t)
+	if err := os.Mkdir(filepath.Join(root, ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(root))
+	_, err := Build(root, t.TempDir(), "owner/example", "")
+	if err == nil || !strings.Contains(err.Error(), "read Git index") {
+		t.Fatalf("expected a damaged repository to fail, got %v", err)
+	}
+}
+
+func TestBuildRequiresGitForCheckout(t *testing.T) {
+	root, _, _ := gitFixture(t)
+	t.Setenv("PATH", "")
+	_, err := Build(root, t.TempDir(), "owner/example", "")
+	if err == nil || !strings.Contains(err.Error(), "read Git index") {
+		t.Fatalf("expected a checkout without Git installed to fail, got %v", err)
 	}
 }
