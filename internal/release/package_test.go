@@ -251,9 +251,26 @@ func TestBuildReportsUnreadableIndex(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, ".git", "index"), []byte("invalid index"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := Build(root, t.TempDir(), "version-fox/vfox-example", "1.0.0")
-	if err == nil || !strings.Contains(err.Error(), "git ls-files") {
-		t.Fatalf("expected git ls-files failure, got %v", err)
+	sub := filepath.Join(root, "sub")
+	plugin := filepath.Join(sub, "plugin")
+	if err := os.CopyFS(plugin, os.DirFS(helperFixture(t, 0644))); err != nil {
+		t.Fatal(err)
+	}
+	// The link's own ancestors have no .git, but the plugin's do.
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(sub, link); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, source := range []string{root, plugin, filepath.Join(link, "plugin")} {
+		out := t.TempDir()
+		_, err := Build(source, out, "version-fox/vfox-example", "1.0.0")
+		if err == nil || !strings.Contains(err.Error(), "git ls-files") {
+			t.Errorf("%s: expected git ls-files failure, got %v", source, err)
+		}
+		if files, err := os.ReadDir(out); err != nil || len(files) != 0 {
+			t.Errorf("%s: expected no release files, got %v, err %v", source, files, err)
+		}
 	}
 }
 

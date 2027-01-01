@@ -77,6 +77,12 @@ func hasGitDirectory(root string) bool {
 	if err != nil {
 		return true // preserve the Git error if we can't rule out a checkout
 	}
+	// Git enters the source directory before walking its parents. Follow
+	// symlinks and Windows junctions so we search the same ancestors.
+	dir, err = filepath.EvalSymlinks(dir)
+	if err != nil {
+		return true
+	}
 	for {
 		if _, err := os.Lstat(filepath.Join(dir, ".git")); !errors.Is(err, os.ErrNotExist) {
 			return true
