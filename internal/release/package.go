@@ -290,6 +290,7 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 	defer state.Close()
 	var buffer bytes.Buffer
 	writer := zip.NewWriter(&buffer)
+	var indexed map[string]bool
 	for _, name := range files {
 		data, err := os.ReadFile(filepath.Join(root, name))
 		if err != nil {
@@ -316,7 +317,10 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 			if err != nil {
 				return nil, err
 			}
-			if info.Mode().Perm()&0111 != 0 {
+			if indexed == nil {
+				indexed = indexedBinExecutables(root)
+			}
+			if info.Mode().Perm()&0111 != 0 || indexed[name] {
 				header.SetMode(0755)
 			}
 		}

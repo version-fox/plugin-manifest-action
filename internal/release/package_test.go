@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -174,6 +175,42 @@ func TestStableVersionValidation(t *testing.T) {
 	}
 }
 
+func TestBuildWithoutGitUsesFileMode(t *testing.T) {
+	root := fixture(t)
+	t.Setenv("PATH", t.TempDir())
+	path := filepath.Join(root, "bin", "helper")
+	if err := os.Mkdir(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("helper"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := Build(root, t.TempDir(), "version-fox/vfox-example", "1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, err := zip.OpenReader(bundle.Archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	entry, err := fs.Stat(archive, "bin/helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := os.FileMode(0644)
+	if info.Mode().Perm()&0111 != 0 {
+		want = 0755
+	}
+	if entry.Mode().Perm() != want {
+		t.Fatalf("source mode %v, archived mode %v, want %v", info.Mode(), entry.Mode(), want)
+	}
+}
+
 func TestBuildIncludesRuntimeBinaries(t *testing.T) {
 	root := fixture(t)
 	installer := []byte("#!/bin/sh\nexit 0\n")
@@ -181,12 +218,17 @@ func TestBuildIncludesRuntimeBinaries(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, "bin", "WiX"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "bin", "install"), installer, 0755); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "bin", "install"), installer, 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(root, "bin", "WiX", "dark.exe"), binary, 0644); err != nil {
 		t.Fatal(err)
 	}
+	// A Windows checkout has no execute bits on disk. Only the index
+	// distinguishes the installer from an ordinary binary.
+	testGit(t, root, "init")
+	testGit(t, root, "add", "--chmod=+x", "--", "bin/install")
+	testGit(t, root, "add", "--chmod=-x", "--", "bin/WiX/dark.exe")
 	bundle, err := Build(root, t.TempDir(), "version-fox/vfox-example", "1.0.0")
 	if err != nil {
 		t.Fatal(err)

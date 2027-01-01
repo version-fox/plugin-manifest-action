@@ -44,6 +44,25 @@ func git(root string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
+// indexedBinExecutables recovers the execute bit missing from Windows checkouts.
+// A source archive or a machine without Git can still use the file modes on disk.
+func indexedBinExecutables(root string) map[string]bool {
+	executable := make(map[string]bool)
+	out, err := command(root, "git", "ls-files", "--stage", "-z", "--", "bin")
+	if err != nil {
+		return executable
+	}
+	// Records are "mode object stage<TAB>path<NUL>". Only use stage zero,
+	// never one side of an unresolved merge.
+	for entry := range strings.SplitSeq(string(out), "\x00") {
+		meta, path, ok := strings.Cut(entry, "\t")
+		if ok && strings.HasPrefix(meta, "100755 ") && strings.HasSuffix(meta, " 0") {
+			executable[path] = true
+		}
+	}
+	return executable
+}
+
 func hasTag(root, ref string) (bool, error) {
 	_, err := git(root, "show-ref", "--verify", "--quiet", ref)
 	if err == nil {

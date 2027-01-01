@@ -62,7 +62,9 @@ automatically. Dependabot is not required for callers following `@v1`.
   `LICENSE.md`, or `LICENSE.txt`. Put runtime data under `lib/` and helpers under
   `bin/`. Other root files are excluded. Symlinks are rejected.
 - ZIP ordering, timestamps, and permissions are normalized. Executable helpers
-  under `bin/` retain executable permissions. Manifests include the ZIP's SHA-256.
+  under `bin/` keep their execute bit if set on disk or in the Git index.
+  This preserves executable helpers in Windows checkouts. Without Git, only
+  the mode on disk is available. Manifests include the ZIP's SHA-256.
 - Checks load metadata and validate Lua syntax and required hooks. They do not
   execute lifecycle hooks or install SDKs, and do not replace behavior tests.
 
