@@ -277,6 +277,13 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 			}
 			return nil
 		}
+		// Submodules have a .git file, nested checkouts a .git directory.
+		if strings.EqualFold(entry.Name(), ".git") {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if entry.IsDir() {
 			return nil
 		}
@@ -294,17 +301,19 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 	defer state.Close()
 	var buffer bytes.Buffer
 	writer := zip.NewWriter(&buffer)
+	var indexed map[string]bool
 	for _, name := range files {
 		data, err := os.ReadFile(filepath.Join(root, name))
 		if err != nil {
 			return nil, err
 		}
 		if strings.HasSuffix(name, ".lua") {
-			if _, err := state.Load(bytes.NewReader(data), name); err != nil {
+			source := luaFileSource(data)
+			if _, err := state.Load(bytes.NewReader(source), name); err != nil {
 				return nil, fmt.Errorf("Lua syntax in %s: %w", name, err)
 			}
 			if method := requiredMethod(name); method != "" {
-				statements, err := parse.Parse(bytes.NewReader(data), name)
+				statements, err := parse.Parse(bytes.NewReader(source), name)
 				if err != nil {
 					return nil, err
 				}
@@ -320,7 +329,13 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 			if err != nil {
 				return nil, err
 			}
-			if info.Mode().Perm()&0111 != 0 {
+			if indexed == nil {
+				indexed, err = indexedBinExecutables(root)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if info.Mode().Perm()&0111 != 0 || indexed[name] {
 				header.SetMode(0755)
 			}
 		}
@@ -371,6 +386,19 @@ func requiredMethod(path string) string {
 	default:
 		return ""
 	}
+}
+
+// luaFileSource mirrors GopherLua's LoadFile without rereading the file.
+// After a leading '#' line it unreads one byte: the newline (preserving
+// line numbers), or the final byte if the file ends without a newline.
+func luaFileSource(data []byte) []byte {
+	if len(data) == 0 || data[0] != '#' {
+		return data
+	}
+	if i := bytes.IndexByte(data, '\n'); i >= 0 {
+		return data[i:]
+	}
+	return data[len(data)-1:]
 }
 
 func pluginAttribute(expr ast.Expr, method string) bool {
