@@ -26,6 +26,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 func command(dir, program string, args ...string) ([]byte, error) {
@@ -55,18 +56,32 @@ func indexedBinExecutables(root string) (map[string]bool, error) {
 	return executable, nil
 }
 
+// Git hooks can export the parent checkout's paths. Environment names are
+// case-insensitive on Windows.
+func parentGitSetting(entry string) bool {
+	name, _, _ := strings.Cut(entry, "=")
+	return strings.EqualFold(name, "GIT_DIR") || strings.EqualFold(name, "GIT_WORK_TREE") ||
+		strings.EqualFold(name, "GIT_INDEX_FILE") || strings.EqualFold(name, "GIT_COMMON_DIR")
+}
+
 func collectIndexedExecutables(root, pathspec, prefix string, executable map[string]bool) error {
 	cmd := exec.Command("git", "ls-files", "--stage", "-z", "--", pathspec)
 	cmd.Dir = root
 	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
 	if prefix != "" {
-		// Hooks export the parent's index. Point Git at this checkout
-		// explicitly so a broken .git cannot lead it back to the parent.
-		cmd.Env = slices.DeleteFunc(cmd.Env, func(entry string) bool {
-			name, _, _ := strings.Cut(entry, "=")
-			return strings.EqualFold(name, "GIT_INDEX_FILE") || strings.EqualFold(name, "GIT_COMMON_DIR")
-		})
-		cmd.Env = append(cmd.Env, "GIT_DIR=.git", "GIT_WORK_TREE=.")
+		// Let Git discover the checkout so it checks repository ownership.
+		cmd.Env = slices.DeleteFunc(cmd.Env, parentGitSetting)
+		// An unusable .git can send Git back to the parent and recurse forever.
+		show := exec.Command("git", "rev-parse", "--show-prefix")
+		var stderr bytes.Buffer
+		show.Dir, show.Env, show.Stderr = root, cmd.Env, &stderr
+		where, err := show.Output()
+		if err != nil {
+			return fmt.Errorf("git rev-parse --show-prefix: %w: %s", err, bytes.TrimSpace(stderr.Bytes()))
+		}
+		if len(bytes.TrimSpace(where)) != 0 {
+			return fmt.Errorf("%s is not a usable Git checkout", filepath.Join(root, ".git"))
+		}
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -99,7 +114,7 @@ func collectIndexedExecutables(root, pathspec, prefix string, executable map[str
 				continue // A file has replaced the submodule.
 			}
 			// An uninitialized submodule has no .git file or directory.
-			if _, err := os.Stat(filepath.Join(sub, ".git")); errors.Is(err, os.ErrNotExist) {
+			if _, err := os.Stat(filepath.Join(sub, ".git")); errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 				continue
 			} else if err != nil {
 				return err

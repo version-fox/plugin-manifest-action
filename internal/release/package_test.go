@@ -418,6 +418,17 @@ func checkSubmoduleModes(t *testing.T, root, name string) {
 	}
 }
 
+func TestParentGitSetting(t *testing.T) {
+	for _, name := range []string{"git_dir", "Git_Work_Tree", "git_index_file", "Git_Common_Dir"} {
+		if !parentGitSetting(name + "=parent") {
+			t.Errorf("inherited %s", name)
+		}
+	}
+	if parentGitSetting("GIT_INDEX_VERSION=4") || parentGitSetting("KEEP=GIT_DIR") {
+		t.Error("removed an unrelated setting")
+	}
+}
+
 func TestBuildSubmoduleInGitHook(t *testing.T) {
 	root := fixture(t)
 	testGit(t, root, "init")
@@ -425,9 +436,11 @@ func TestBuildSubmoduleInGitHook(t *testing.T) {
 	addSubmodule(t, sub, "nested")
 	for _, env := range []struct{ name, value string }{
 		{"GIT_INDEX_FILE", ".git/index"},
+		{"git_index_file", ".git/index"},
 		{"GIT_DIR", filepath.Join(root, ".git")},
 		{"GIT_WORK_TREE", root},
-		{"GIT_COMMON_DIR", filepath.Join(root, ".git")},
+		// The parent's .git is a directory, but the submodule's is a file.
+		{"GIT_COMMON_DIR", ".git"},
 	} {
 		t.Run(env.name, func(t *testing.T) {
 			t.Setenv(env.name, env.value)
@@ -436,17 +449,55 @@ func TestBuildSubmoduleInGitHook(t *testing.T) {
 	}
 }
 
-func TestBuildPackagesFileReplacingSubmodule(t *testing.T) {
+// Only the parent is trusted. Git must check the submodule independently.
+func TestBuildReportsRefusedSubmodule(t *testing.T) {
 	root := fixture(t)
 	testGit(t, root, "init")
-	sub := addSubmodule(t, root, "bin/helper")
-	if err := os.Rename(sub, filepath.Join(t.TempDir(), "sub")); err != nil {
+	addSubmodule(t, root, "bin/sub")
+	config := filepath.Join(t.TempDir(), "gitconfig")
+	testGit(t, root, "config", "--file", config, "safe.directory", testGit(t, root, "rev-parse", "--show-toplevel"))
+	t.Setenv("GIT_CONFIG_GLOBAL", config)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+	_, err := Build(root, t.TempDir(), "version-fox/vfox-example", "1.0.0")
+	if err == nil || !strings.Contains(err.Error(), "submodule bin/sub") || !strings.Contains(err.Error(), "dubious ownership") {
+		t.Fatalf("expected Git to refuse the submodule, got %v", err)
+	}
+}
+
+func TestBuildReportsUnreadableSubmodule(t *testing.T) {
+	root := fixture(t)
+	testGit(t, root, "init")
+	sub := addSubmodule(t, root, "bin/sub")
+	link := filepath.Join(sub, ".git")
+	if err := os.Remove(link); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(sub, []byte("file"), 0644); err != nil {
-		t.Fatal(err)
+	if err := os.Symlink(".git", link); err != nil {
+		t.Skipf("cannot create a symlink: %v", err)
 	}
-	checkDiskMode(t, root)
+	_, err := Build(root, t.TempDir(), "version-fox/vfox-example", "1.0.0")
+	if err == nil || !strings.Contains(err.Error(), link) {
+		t.Fatalf("expected a stat error for %s, got %v", link, err)
+	}
+}
+
+func TestBuildPackagesFileReplacingSubmodule(t *testing.T) {
+	for _, name := range []string{"bin/helper", "bin/helper/sub"} {
+		t.Run(name, func(t *testing.T) {
+			root := fixture(t)
+			testGit(t, root, "init")
+			addSubmodule(t, root, name)
+			dir := filepath.Join(root, "bin", "helper")
+			if err := os.Rename(dir, filepath.Join(t.TempDir(), "helper")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(dir, []byte("file"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			checkDiskMode(t, root)
+		})
+	}
 }
 
 func TestBuildReportsBrokenSubmodule(t *testing.T) {
