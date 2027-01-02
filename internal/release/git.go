@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -58,6 +59,15 @@ func collectIndexedExecutables(root, pathspec, prefix string, executable map[str
 	cmd := exec.Command("git", "ls-files", "--stage", "-z", "--", pathspec)
 	cmd.Dir = root
 	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
+	if prefix != "" {
+		// Hooks export the parent's index. Point Git at this checkout
+		// explicitly so a broken .git cannot lead it back to the parent.
+		cmd.Env = slices.DeleteFunc(cmd.Env, func(entry string) bool {
+			name, _, _ := strings.Cut(entry, "=")
+			return strings.EqualFold(name, "GIT_INDEX_FILE") || strings.EqualFold(name, "GIT_COMMON_DIR")
+		})
+		cmd.Env = append(cmd.Env, "GIT_DIR=.git", "GIT_WORK_TREE=.")
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -66,8 +76,9 @@ func collectIndexedExecutables(root, pathspec, prefix string, executable map[str
 		// or a mount point. A refused checkout also exits 128, but with a
 		// different diagnostic that must reach the caller.
 		var exit *exec.ExitError
-		if errors.Is(err, exec.ErrNotFound) || (errors.As(err, &exit) && exit.ExitCode() == 128 &&
-			regexp.MustCompile(`(?m)^fatal: not a git repository \(or any `).Match(stderr.Bytes())) {
+		outside := errors.As(err, &exit) && exit.ExitCode() == 128 &&
+			regexp.MustCompile(`(?m)^fatal: not a git repository \(or any `).Match(stderr.Bytes())
+		if prefix == "" && (errors.Is(err, exec.ErrNotFound) || outside) {
 			return nil
 		}
 		return fmt.Errorf("git ls-files: %w: %s", err, bytes.TrimSpace(stderr.Bytes()))
@@ -83,9 +94,11 @@ func collectIndexedExecutables(root, pathspec, prefix string, executable map[str
 		case strings.HasPrefix(meta, "100755 "):
 			executable[prefix+path] = true
 		case strings.HasPrefix(meta, "160000 "):
-			// An uninitialized submodule has no .git file or directory.
-			// Running Git there would read the parent's index instead.
 			sub := filepath.Join(root, filepath.FromSlash(path))
+			if info, err := os.Lstat(sub); err == nil && !info.IsDir() {
+				continue // A file has replaced the submodule.
+			}
+			// An uninitialized submodule has no .git file or directory.
 			if _, err := os.Stat(filepath.Join(sub, ".git")); errors.Is(err, os.ErrNotExist) {
 				continue
 			} else if err != nil {
