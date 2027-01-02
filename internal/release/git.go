@@ -20,9 +20,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"syscall"
 )
 
 func command(dir, program string, args ...string) ([]byte, error) {
@@ -46,9 +50,39 @@ func git(root string, args ...string) (string, error) {
 // A source archive or a machine without Git can still use the file modes on disk.
 func indexedBinExecutables(root string) (map[string]bool, error) {
 	executable := make(map[string]bool)
-	cmd := exec.Command("git", "ls-files", "--stage", "-z", "--", "bin")
+	if err := collectIndexedExecutables(root, "bin", "", executable); err != nil {
+		return nil, err
+	}
+	return executable, nil
+}
+
+// Git hooks can export the parent checkout's paths. Environment names are
+// case-insensitive on Windows.
+func parentGitSetting(entry string) bool {
+	name, _, _ := strings.Cut(entry, "=")
+	return strings.EqualFold(name, "GIT_DIR") || strings.EqualFold(name, "GIT_WORK_TREE") ||
+		strings.EqualFold(name, "GIT_INDEX_FILE") || strings.EqualFold(name, "GIT_COMMON_DIR")
+}
+
+func collectIndexedExecutables(root, pathspec, prefix string, executable map[string]bool) error {
+	cmd := exec.Command("git", "ls-files", "--stage", "-z", "--", pathspec)
 	cmd.Dir = root
 	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
+	if prefix != "" {
+		// Let Git discover the checkout so it checks repository ownership.
+		cmd.Env = slices.DeleteFunc(cmd.Env, parentGitSetting)
+		// An unusable .git can send Git back to the parent and recurse forever.
+		show := exec.Command("git", "rev-parse", "--show-prefix")
+		var stderr bytes.Buffer
+		show.Dir, show.Env, show.Stderr = root, cmd.Env, &stderr
+		where, err := show.Output()
+		if err != nil {
+			return fmt.Errorf("git rev-parse --show-prefix: %w: %s", err, bytes.TrimSpace(stderr.Bytes()))
+		}
+		if len(bytes.TrimSpace(where)) != 0 {
+			return fmt.Errorf("%s is not a usable Git checkout", filepath.Join(root, ".git"))
+		}
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -57,21 +91,40 @@ func indexedBinExecutables(root string) (map[string]bool, error) {
 		// or a mount point. A refused checkout also exits 128, but with a
 		// different diagnostic that must reach the caller.
 		var exit *exec.ExitError
-		if errors.Is(err, exec.ErrNotFound) || (errors.As(err, &exit) && exit.ExitCode() == 128 &&
-			regexp.MustCompile(`(?m)^fatal: not a git repository \(or any `).Match(stderr.Bytes())) {
-			return executable, nil
+		outside := errors.As(err, &exit) && exit.ExitCode() == 128 &&
+			regexp.MustCompile(`(?m)^fatal: not a git repository \(or any `).Match(stderr.Bytes())
+		if prefix == "" && (errors.Is(err, exec.ErrNotFound) || outside) {
+			return nil
 		}
-		return nil, fmt.Errorf("git ls-files: %w: %s", err, bytes.TrimSpace(stderr.Bytes()))
+		return fmt.Errorf("git ls-files: %w: %s", err, bytes.TrimSpace(stderr.Bytes()))
 	}
 	// Records are "mode object stage<TAB>path<NUL>". Only use stage zero,
 	// never one side of an unresolved merge.
 	for entry := range strings.SplitSeq(string(out), "\x00") {
 		meta, path, ok := strings.Cut(entry, "\t")
-		if ok && strings.HasPrefix(meta, "100755 ") && strings.HasSuffix(meta, " 0") {
-			executable[path] = true
+		if !ok || !strings.HasSuffix(meta, " 0") {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(meta, "100755 "):
+			executable[prefix+path] = true
+		case strings.HasPrefix(meta, "160000 "):
+			sub := filepath.Join(root, filepath.FromSlash(path))
+			if info, err := os.Lstat(sub); err == nil && !info.IsDir() {
+				continue // A file has replaced the submodule.
+			}
+			// An uninitialized submodule has no .git file or directory.
+			if _, err := os.Stat(filepath.Join(sub, ".git")); errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				continue
+			} else if err != nil {
+				return err
+			}
+			if err := collectIndexedExecutables(sub, ".", prefix+path+"/", executable); err != nil {
+				return fmt.Errorf("submodule %s: %w", path, err)
+			}
 		}
 	}
-	return executable, nil
+	return nil
 }
 
 func hasTag(root, ref string) (bool, error) {
