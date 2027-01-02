@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -275,19 +276,21 @@ func followSourceLinks(path string) (string, error) {
 }
 
 // sourceFS opens the root directly; os.DirFS appends a dot component that
-// Windows rejects in a volume GUID path. Localize preserves the fs.FS path
-// contract, including rejecting platform-specific separators and device names.
+// Windows rejects in a volume GUID path. The walk must also accept existing
+// directory names that filepath.Localize rejects (non-UTF-8 names on Unix
+// and reserved names on Windows), while excluding nonlocal paths.
 type sourceFS string
 
 func (root sourceFS) Open(name string) (fs.File, error) {
-	local, err := filepath.Localize(name)
-	if err != nil {
+	// Names come from the internal directory walk, not from external input.
+	if name != path.Clean(name) || path.IsAbs(name) || name == ".." || strings.HasPrefix(name, "../") ||
+		strings.ContainsRune(name, 0) || (runtime.GOOS == "windows" && strings.ContainsAny(name, `\:`)) {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
 	}
 	if name == "." {
 		return os.Open(string(root))
 	}
-	return os.Open(filepath.Join(string(root), local))
+	return os.Open(filepath.Join(string(root), filepath.FromSlash(name)))
 }
 
 func Build(root, out, repository, version string) (*Bundle, error) {

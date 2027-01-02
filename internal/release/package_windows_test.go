@@ -211,7 +211,7 @@ func TestBuildThroughWindowsVolumePathSymlink(t *testing.T) {
 
 func TestSourceFSRejectsWindowsPaths(t *testing.T) {
 	source := sourceFS(fixture(t))
-	for _, name := range []string{`..\outside`, `C:relative`, `C:\absolute`, `hooks\available.lua`, "NUL", "metadata.lua:stream"} {
+	for _, name := range []string{`..\outside`, `C:relative`, `C:\absolute`, `hooks\available.lua`, `\\server\share`, `\\?\C:\outside`, `C:/absolute`, "metadata.lua:stream"} {
 		if f, err := source.Open(name); !errors.Is(err, fs.ErrInvalid) {
 			if f != nil {
 				f.Close()
@@ -219,4 +219,23 @@ func TestSourceFSRejectsWindowsPaths(t *testing.T) {
 			t.Errorf("Open(%q) = %v, want invalid path", name, err)
 		}
 	}
+}
+
+// The Win32 extended path namespace allows a directory named aux on disk.
+func TestBuildKeepsReservedDirectoryName(t *testing.T) {
+	root := fixture(t)
+	dir := `\\?\` + filepath.Join(root, "lib") + `\aux`
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	const contents = "return {}\n"
+	if err := os.WriteFile(dir+`\a.lua`, []byte(contents), 0644); err != nil {
+		t.Fatal(err)
+	}
+	assertPluginArchiveMember(t, root, "lib/aux/a.lua", contents)
 }
