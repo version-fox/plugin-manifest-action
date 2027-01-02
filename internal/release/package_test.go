@@ -20,6 +20,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -240,6 +241,32 @@ func TestUpdateVersionPreservesOtherMetadata(t *testing.T) {
 	}
 	if _, err := Build(root, t.TempDir(), "version-fox/vfox-example", "1.2.3"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestReadMetadataPluginName(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		valid bool
+	}{
+		{"a", true}, {"My-Tool2", true}, {"my_tool", true},
+		{"7zip", false}, {"my.tool", false}, {"-tool", false}, {"_tool", false},
+		{"my tool", false}, {"tool\n", false}, {"café", false},
+	} {
+		root := t.TempDir()
+		source := fmt.Sprintf(`PLUGIN = {name = %q, version = "1.0.0",
+			homepage = "https://example.com", license = "MIT", description = "test"}`, tc.name)
+		if err := os.WriteFile(filepath.Join(root, "metadata.lua"), []byte(source), 0644); err != nil {
+			t.Fatal(err)
+		}
+		meta, err := ReadMetadata(root)
+		if tc.valid {
+			if err != nil || meta["name"] != tc.name {
+				t.Errorf("name %q: got %v, %v", tc.name, meta, err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), "PLUGIN.name") {
+			t.Errorf("name %q: expected a PLUGIN.name error, got %v", tc.name, err)
+		}
 	}
 }
 
