@@ -39,6 +39,7 @@ import (
 )
 
 var stableVersion = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
+var pluginName = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]*$`) // vfox plugin.IsValidName
 var repositoryName = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 var versionAssignment = regexp.MustCompile(`(?m)^(\s*PLUGIN\.version\s*=\s*)(["'])([^"'\r\n]*)(["'])(\s*(?:--[^\r\n]*)?)$`)
 
@@ -122,6 +123,9 @@ func ReadMetadata(root string) (map[string]any, error) {
 		if v, ok := metadata[key].(string); !ok || strings.TrimSpace(v) == "" {
 			return nil, fmt.Errorf("metadata %s must be a nonempty string", key)
 		}
+	}
+	if name := metadata["name"].(string); !pluginName.MatchString(name) {
+		return nil, fmt.Errorf("PLUGIN.name %q must start with an ASCII letter and contain only A-Z, a-z, 0-9, _ or -", name)
 	}
 	if _, err := ParseVersion(metadata["version"].(string)); err != nil {
 		return nil, err

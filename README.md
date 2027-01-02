@@ -61,6 +61,8 @@ tag 发布不会修改标签中的源码。
 - `metadata.lua` 必须定义 `PLUGIN`，包含 name、version、homepage、license 和
   description。自动修改版本要求文件中只有一个独立的 `PLUGIN.version = "X.Y.Z"`
   赋值，与模板一致。
+- `PLUGIN.name` 必须以英文字母开头，其余字符只能是英文字母、数字（`0-9`）、
+  下划线（`_`）或连字符（`-`），例如 `My-Tool2`。
 - 必需文件 `hooks/available.lua`、`hooks/pre_install.lua`、`hooks/env_keys.lua`
   分别直接定义 `PLUGIN:Available`、`PLUGIN:PreInstall`、`PLUGIN:EnvKeys`。
 - 包含 `metadata.lua`、`hooks/`、`lib/`、`bin/`，以及可选的 `LICENSE`、`LICENSE.md` 或
