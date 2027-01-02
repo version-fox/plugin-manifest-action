@@ -57,6 +57,8 @@ automatically. Dependabot is not required for callers following `@v1`.
 - Use `metadata.lua` + `hooks/`; the `main.lua` layout is not supported.
 - Metadata must define name, version, homepage, license, and description.
   Automatic versioning requires one standalone `PLUGIN.version = "X.Y.Z"` assignment.
+- `PLUGIN.name` must start with an ASCII letter. The remaining characters can
+  be ASCII letters, digits (`0-9`), `_` or `-`. For example, `My-Tool2` is valid.
 - Required hook files must directly define `Available`, `PreInstall`, and `EnvKeys`.
 - Packages include `metadata.lua`, `hooks/`, `lib/`, `bin/`, and optional `LICENSE`,
   `LICENSE.md`, or `LICENSE.txt`. Put runtime data under `lib/` and helpers under
