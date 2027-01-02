@@ -327,6 +327,60 @@ func TestBuildReportsUnreadableIndex(t *testing.T) {
 	}
 }
 
+func TestBuildKeepsSubmoduleBinModes(t *testing.T) {
+	for _, name := range []string{"bin", "bin/vendor tools"} {
+		t.Run(name, func(t *testing.T) {
+			root := fixture(t)
+			testGit(t, root, "init")
+			// A checked-out submodule has a gitlink in the parent and its own
+			// index. Only the index distinguishes these two files on Windows.
+			add := func(parent, path string) string {
+				t.Helper()
+				dir := filepath.Join(parent, path)
+				if err := os.MkdirAll(dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+				testGit(t, dir, "init", "--separate-git-dir", t.TempDir())
+				for _, file := range []string{"tool", "data"} {
+					if err := os.WriteFile(filepath.Join(dir, file), []byte(file), 0644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				testGit(t, dir, "add", "--chmod=+x", "tool")
+				testGit(t, dir, "add", "--chmod=-x", "data")
+				testGit(t, dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Helpers")
+				oid := testGit(t, dir, "rev-parse", "HEAD")
+				testGit(t, parent, "update-index", "--add", "--cacheinfo", "160000", oid, path)
+				return dir
+			}
+			sub := add(root, name)
+			add(sub, "nested")
+			// An uninitialized sibling has no index to consult.
+			testGit(t, sub, "update-index", "--add", "--cacheinfo", "160000", testGit(t, sub, "rev-parse", "HEAD"), "absent")
+			bundle, err := Build(root, t.TempDir(), "version-fox/vfox-example", "1.0.0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			archive, err := zip.OpenReader(bundle.Archive)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer archive.Close()
+			for _, dir := range []string{name, name + "/nested"} {
+				for file, want := range map[string]os.FileMode{"tool": 0755, "data": 0644} {
+					info, err := fs.Stat(archive, dir+"/"+file)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := info.Mode().Perm(); got != want {
+						t.Errorf("%s/%s: mode %04o, want %04o", dir, file, got, want)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestBuildIncludesRuntimeBinaries(t *testing.T) {
 	root := fixture(t)
 	installer := []byte("#!/bin/sh\nexit 0\n")

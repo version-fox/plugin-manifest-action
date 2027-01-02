@@ -20,7 +20,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -46,7 +48,14 @@ func git(root string, args ...string) (string, error) {
 // A source archive or a machine without Git can still use the file modes on disk.
 func indexedBinExecutables(root string) (map[string]bool, error) {
 	executable := make(map[string]bool)
-	cmd := exec.Command("git", "ls-files", "--stage", "-z", "--", "bin")
+	if err := collectIndexedExecutables(root, "bin", "", executable); err != nil {
+		return nil, err
+	}
+	return executable, nil
+}
+
+func collectIndexedExecutables(root, pathspec, prefix string, executable map[string]bool) error {
+	cmd := exec.Command("git", "ls-files", "--stage", "-z", "--", pathspec)
 	cmd.Dir = root
 	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
 	var stderr bytes.Buffer
@@ -59,19 +68,35 @@ func indexedBinExecutables(root string) (map[string]bool, error) {
 		var exit *exec.ExitError
 		if errors.Is(err, exec.ErrNotFound) || (errors.As(err, &exit) && exit.ExitCode() == 128 &&
 			regexp.MustCompile(`(?m)^fatal: not a git repository \(or any `).Match(stderr.Bytes())) {
-			return executable, nil
+			return nil
 		}
-		return nil, fmt.Errorf("git ls-files: %w: %s", err, bytes.TrimSpace(stderr.Bytes()))
+		return fmt.Errorf("git ls-files: %w: %s", err, bytes.TrimSpace(stderr.Bytes()))
 	}
 	// Records are "mode object stage<TAB>path<NUL>". Only use stage zero,
 	// never one side of an unresolved merge.
 	for entry := range strings.SplitSeq(string(out), "\x00") {
 		meta, path, ok := strings.Cut(entry, "\t")
-		if ok && strings.HasPrefix(meta, "100755 ") && strings.HasSuffix(meta, " 0") {
-			executable[path] = true
+		if !ok || !strings.HasSuffix(meta, " 0") {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(meta, "100755 "):
+			executable[prefix+path] = true
+		case strings.HasPrefix(meta, "160000 "):
+			// An uninitialized submodule has no .git file or directory.
+			// Running Git there would read the parent's index instead.
+			sub := filepath.Join(root, filepath.FromSlash(path))
+			if _, err := os.Stat(filepath.Join(sub, ".git")); errors.Is(err, os.ErrNotExist) {
+				continue
+			} else if err != nil {
+				return err
+			}
+			if err := collectIndexedExecutables(sub, ".", prefix+path+"/", executable); err != nil {
+				return fmt.Errorf("submodule %s: %w", path, err)
+			}
 		}
 	}
-	return executable, nil
+	return nil
 }
 
 func hasTag(root, ref string) (bool, error) {
