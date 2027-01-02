@@ -60,6 +60,31 @@ func TestBuildRejectsVersionMismatch(t *testing.T) {
 	}
 }
 
+func TestBuildIgnoresNestedGitMetadata(t *testing.T) {
+	root := fixture(t)
+	clean, err := Build(root, t.TempDir(), "version-fox/vfox-example", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The submodule's .git file sorts before lib/data.json, which must still be packed.
+	for _, name := range []string{"lib/.git", "bin/vendor/.git/config", "hooks/dependency/.GiT/HEAD"} {
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("git metadata\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	withGit, err := Build(root, t.TempDir(), "version-fox/vfox-example", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withGit.SHA256 != clean.SHA256 {
+		t.Fatal("nested Git metadata changed the plugin archive")
+	}
+}
+
 func TestBuildDeterministicAndConsistent(t *testing.T) {
 	root := fixture(t)
 	first, err := Build(root, t.TempDir(), "version-fox/vfox-example", "1.0.0")

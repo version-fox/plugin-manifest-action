@@ -273,6 +273,13 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 			}
 			return nil
 		}
+		// Submodules have a .git file, nested checkouts a .git directory.
+		if strings.EqualFold(entry.Name(), ".git") {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if entry.IsDir() {
 			return nil
 		}
