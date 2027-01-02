@@ -476,6 +476,182 @@ func TestBuildReportsUnreadableIndex(t *testing.T) {
 	}
 }
 
+// A checked-out submodule has a gitlink in the parent and its own
+// index. Only the index distinguishes these two files on Windows.
+func addSubmodule(t *testing.T, parent, path string) string {
+	t.Helper()
+	dir := filepath.Join(parent, path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, dir, "init", "--separate-git-dir", t.TempDir())
+	for _, file := range []string{"tool", "data"} {
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(file), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	testGit(t, dir, "add", "--chmod=+x", "tool")
+	testGit(t, dir, "add", "--chmod=-x", "data")
+	testGit(t, dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Helpers")
+	oid := testGit(t, dir, "rev-parse", "HEAD")
+	testGit(t, parent, "update-index", "--add", "--cacheinfo", "160000", oid, path)
+	return dir
+}
+
+func TestBuildKeepsSubmoduleBinModes(t *testing.T) {
+	for _, name := range []string{"bin", "bin/vendor tools"} {
+		t.Run(name, func(t *testing.T) {
+			root := fixture(t)
+			testGit(t, root, "init")
+			sub := addSubmodule(t, root, name)
+			addSubmodule(t, sub, "nested")
+			// An uninitialized sibling can be missing or an empty directory.
+			oid := testGit(t, sub, "rev-parse", "HEAD")
+			for _, path := range []string{"absent", "empty"} {
+				testGit(t, sub, "update-index", "--add", "--cacheinfo", "160000", oid, path)
+			}
+			if err := os.Mkdir(filepath.Join(sub, "empty"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			checkSubmoduleModes(t, root, name)
+		})
+	}
+}
+
+func checkSubmoduleModes(t *testing.T, root, name string) {
+	t.Helper()
+	bundle, err := Build(root, t.TempDir(), "version-fox/vfox-example", "1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, err := zip.OpenReader(bundle.Archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	for _, dir := range []string{name, name + "/nested"} {
+		for file, want := range map[string]os.FileMode{"tool": 0755, "data": 0644} {
+			info, err := fs.Stat(archive, dir+"/"+file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := info.Mode().Perm(); got != want {
+				t.Errorf("%s/%s: mode %04o, want %04o", dir, file, got, want)
+			}
+		}
+	}
+}
+
+func TestParentGitSetting(t *testing.T) {
+	for _, name := range []string{"git_dir", "Git_Work_Tree", "git_index_file", "Git_Common_Dir"} {
+		if !parentGitSetting(name + "=parent") {
+			t.Errorf("inherited %s", name)
+		}
+	}
+	if parentGitSetting("GIT_INDEX_VERSION=4") || parentGitSetting("KEEP=GIT_DIR") {
+		t.Error("removed an unrelated setting")
+	}
+}
+
+func TestBuildSubmoduleInGitHook(t *testing.T) {
+	root := fixture(t)
+	testGit(t, root, "init")
+	sub := addSubmodule(t, root, "bin/sub")
+	addSubmodule(t, sub, "nested")
+	for _, env := range []struct{ name, value string }{
+		{"GIT_INDEX_FILE", ".git/index"},
+		{"git_index_file", ".git/index"},
+		{"GIT_DIR", filepath.Join(root, ".git")},
+		{"GIT_WORK_TREE", root},
+		// The parent's .git is a directory, but the submodule's is a file.
+		{"GIT_COMMON_DIR", ".git"},
+	} {
+		t.Run(env.name, func(t *testing.T) {
+			t.Setenv(env.name, env.value)
+			checkSubmoduleModes(t, root, "bin/sub")
+		})
+	}
+}
+
+// Only the parent is trusted. Git must check the submodule independently.
+func TestBuildReportsRefusedSubmodule(t *testing.T) {
+	root := fixture(t)
+	testGit(t, root, "init")
+	addSubmodule(t, root, "bin/sub")
+	config := filepath.Join(t.TempDir(), "gitconfig")
+	testGit(t, root, "config", "--file", config, "safe.directory", testGit(t, root, "rev-parse", "--show-toplevel"))
+	t.Setenv("GIT_CONFIG_GLOBAL", config)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+	_, err := Build(root, t.TempDir(), "version-fox/vfox-example", "1.0.0")
+	if err == nil || !strings.Contains(err.Error(), "submodule bin/sub") || !strings.Contains(err.Error(), "dubious ownership") {
+		t.Fatalf("expected Git to refuse the submodule, got %v", err)
+	}
+}
+
+func TestBuildReportsUnreadableSubmodule(t *testing.T) {
+	root := fixture(t)
+	testGit(t, root, "init")
+	sub := addSubmodule(t, root, "bin/sub")
+	link := filepath.Join(sub, ".git")
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".git", link); err != nil {
+		t.Skipf("cannot create a symlink: %v", err)
+	}
+	_, err := Build(root, t.TempDir(), "version-fox/vfox-example", "1.0.0")
+	if err == nil || !strings.Contains(err.Error(), filepath.Join("bin", "sub", ".git")) {
+		t.Fatalf("expected a stat error for %s, got %v", link, err)
+	}
+}
+
+func TestBuildPackagesFileReplacingSubmodule(t *testing.T) {
+	for _, name := range []string{"bin/helper", "bin/helper/sub"} {
+		t.Run(name, func(t *testing.T) {
+			root := fixture(t)
+			testGit(t, root, "init")
+			addSubmodule(t, root, name)
+			dir := filepath.Join(root, "bin", "helper")
+			if err := os.Rename(dir, filepath.Join(t.TempDir(), "helper")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(dir, []byte("file"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			checkDiskMode(t, root)
+		})
+	}
+}
+
+func TestBuildReportsBrokenSubmodule(t *testing.T) {
+	for _, state := range []string{"empty .git", "corrupt index"} {
+		t.Run(state, func(t *testing.T) {
+			root := fixture(t)
+			testGit(t, root, "init")
+			sub := addSubmodule(t, root, "bin/sub")
+			if state == "empty .git" {
+				gitFile := filepath.Join(sub, ".git")
+				if err := os.Remove(gitFile); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(gitFile, 0755); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				dir := testGit(t, sub, "rev-parse", "--absolute-git-dir")
+				if err := os.WriteFile(filepath.Join(dir, "index"), []byte("invalid index"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := Build(root, t.TempDir(), "version-fox/vfox-example", "1.0.0")
+			if err == nil || !strings.Contains(err.Error(), "submodule bin/sub") {
+				t.Fatalf("expected the submodule's Git error, got %v", err)
+			}
+		})
+	}
+}
+
 func TestBuildIncludesRuntimeBinaries(t *testing.T) {
 	root := fixture(t)
 	installer := []byte("#!/bin/sh\nexit 0\n")
