@@ -21,7 +21,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -174,6 +176,104 @@ func TestStableVersionValidation(t *testing.T) {
 	}
 }
 
+func helperFixture(t *testing.T, mode os.FileMode) string {
+	t.Helper()
+	root := fixture(t)
+	path := filepath.Join(root, "bin", "helper")
+	if err := os.Mkdir(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("helper"), mode); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func checkDiskMode(t *testing.T, root string) {
+	t.Helper()
+	info, err := os.Stat(filepath.Join(root, "bin", "helper"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := Build(root, t.TempDir(), "version-fox/vfox-example", "1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, err := zip.OpenReader(bundle.Archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	entry, err := fs.Stat(archive, "bin/helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := os.FileMode(0644)
+	if info.Mode().Perm()&0111 != 0 {
+		want = 0755
+	}
+	if entry.Mode().Perm() != want {
+		t.Fatalf("source mode %v, archived mode %v, want %v", info.Mode(), entry.Mode(), want)
+	}
+}
+
+func TestBuildWithoutGitUsesFileMode(t *testing.T) {
+	root := helperFixture(t, 0755)
+	testGit(t, root, "init")
+	t.Setenv("PATH", t.TempDir())
+	checkDiskMode(t, root)
+}
+
+func TestBuildOutsideCheckoutUsesFileMode(t *testing.T) {
+	checkDiskMode(t, helperFixture(t, 0755))
+}
+
+func TestBuildIgnoresUnmergedExecutableStages(t *testing.T) {
+	root := helperFixture(t, 0644)
+	testGit(t, root, "init")
+	oid := testGit(t, root, "hash-object", "-w", "--", "bin/helper")
+	// Install only conflict stages. None of them is a resolved mode.
+	cmd := exec.Command("git", "update-index", "--index-info")
+	cmd.Dir = root
+	cmd.Stdin = strings.NewReader(
+		"100755 " + oid + " 1\tbin/helper\n" +
+			"100755 " + oid + " 2\tbin/helper\n" +
+			"100755 " + oid + " 3\tbin/helper\n")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git update-index: %v: %s", err, out)
+	}
+	checkDiskMode(t, root)
+}
+
+func TestBuildReportsUnreadableIndex(t *testing.T) {
+	root := helperFixture(t, 0644)
+	testGit(t, root, "init")
+	if err := os.WriteFile(filepath.Join(root, ".git", "index"), []byte("invalid index"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(root, "sub")
+	plugin := filepath.Join(sub, "plugin")
+	if err := os.CopyFS(plugin, os.DirFS(helperFixture(t, 0644))); err != nil {
+		t.Fatal(err)
+	}
+	// The link's own ancestors have no .git, but the plugin's do.
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(sub, link); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, source := range []string{root, plugin, filepath.Join(link, "plugin")} {
+		out := t.TempDir()
+		_, err := Build(source, out, "version-fox/vfox-example", "1.0.0")
+		if err == nil || !strings.Contains(err.Error(), "git ls-files") {
+			t.Errorf("%s: expected git ls-files failure, got %v", source, err)
+		}
+		if files, err := os.ReadDir(out); err != nil || len(files) != 0 {
+			t.Errorf("%s: expected no release files, got %v, err %v", source, files, err)
+		}
+	}
+}
+
 func TestBuildIncludesRuntimeBinaries(t *testing.T) {
 	root := fixture(t)
 	installer := []byte("#!/bin/sh\nexit 0\n")
@@ -181,12 +281,17 @@ func TestBuildIncludesRuntimeBinaries(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, "bin", "WiX"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "bin", "install"), installer, 0755); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "bin", "install"), installer, 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(root, "bin", "WiX", "dark.exe"), binary, 0644); err != nil {
 		t.Fatal(err)
 	}
+	// A Windows checkout has no execute bits on disk. Only the index
+	// distinguishes the installer from an ordinary binary.
+	testGit(t, root, "init")
+	testGit(t, root, "add", "-f", "--chmod=+x", "--", "bin/install")
+	testGit(t, root, "add", "-f", "--chmod=-x", "--", "bin/WiX/dark.exe")
 	bundle, err := Build(root, t.TempDir(), "version-fox/vfox-example", "1.0.0")
 	if err != nil {
 		t.Fatal(err)

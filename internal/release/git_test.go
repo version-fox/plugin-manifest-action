@@ -17,6 +17,7 @@
 package release
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -36,6 +37,8 @@ func gitFixture(t *testing.T) (string, string, string) {
 	root := fixture(t)
 	remote := filepath.Join(t.TempDir(), "remote.git")
 	testGit(t, root, "init", "-b", "main")
+	// Keep the fixture's LF bytes stable across checkouts.
+	testGit(t, root, "config", "core.autocrlf", "false")
 	testGit(t, root, "config", "user.name", "Test")
 	testGit(t, root, "config", "user.email", "test@example.com")
 	testGit(t, root, "add", ".")
@@ -48,6 +51,25 @@ func gitFixture(t *testing.T) (string, string, string) {
 
 func TestReleaseRetryUsesSameCommit(t *testing.T) {
 	root, _, source := gitFixture(t)
+	testReleaseRetry(t, root, source)
+}
+
+func TestReleaseRetryWithCRLFCheckout(t *testing.T) {
+	_, remote, source := gitFixture(t)
+	root := t.TempDir()
+	testGit(t, root, "clone", "-c", "core.autocrlf=true", "-b", "main", remote, ".")
+	data, err := os.ReadFile(filepath.Join(root, "metadata.lua"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(data, []byte("\r\n")) {
+		t.Fatal("expected CRLF in the checkout")
+	}
+	testReleaseRetry(t, root, source)
+}
+
+func testReleaseRetry(t *testing.T, root, source string) {
+	t.Helper()
 	req := Request{Root: root, Version: "1.0.1", SourceSHA: source, Branch: "main", Event: "workflow_dispatch", Ref: "refs/heads/main"}
 	first, err := Prepare(req)
 	if err != nil {
