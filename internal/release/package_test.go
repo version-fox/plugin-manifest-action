@@ -112,6 +112,59 @@ func TestBuildDeterministicAndConsistent(t *testing.T) {
 	}
 }
 
+func TestBuildKeepsLuaHashLinesInArchive(t *testing.T) {
+	root := fixture(t)
+	if err := os.Mkdir(filepath.Join(root, "bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"hooks/available.lua": "# comment\r\nfunction PLUGIN:Available(ctx) return {} end\r\n",
+		"lib/tool.lua":        "#!/usr/bin/env lua\nreturn {}\n",
+		"bin/helper.lua":      "#!/usr/bin/env lua\nprint('hello')\n",
+	}
+	for name, source := range files {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(source), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	bundle, err := Build(root, t.TempDir(), "version-fox/vfox-example", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, err := zip.OpenReader(bundle.Archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	for name, want := range files {
+		got, err := fs.ReadFile(archive, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Errorf("%s: got %q, want %q", name, got, want)
+		}
+	}
+}
+
+func TestBuildReportsLuaErrorsAfterHash(t *testing.T) {
+	for _, tc := range []struct{ source, location string }{
+		{"#!/usr/bin/env lua\n# another line\nreturn {}\n", "line:2"},
+		{"#", "line:1"},
+		{"#!/usr/bin/env lua", "at EOF"},
+	} {
+		root := fixture(t)
+		if err := os.WriteFile(filepath.Join(root, "lib", "tool.lua"), []byte(tc.source), 0644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Build(root, t.TempDir(), "version-fox/vfox-example", "")
+		if err == nil || !strings.Contains(err.Error(), "lib/tool.lua "+tc.location) {
+			t.Errorf("%q: expected Lua error with %s, got %v", tc.source, tc.location, err)
+		}
+	}
+}
+
 func TestValidationRejectsBrokenPlugin(t *testing.T) {
 	for _, tc := range []struct {
 		name, file, content string
