@@ -329,3 +329,48 @@ func TestBuildIncludesRuntimeBinaries(t *testing.T) {
 		t.Fatalf("runtime helpers are missing from plugin archive: %v", want)
 	}
 }
+
+func TestFollowSourceLinksRelativeTarget(t *testing.T) {
+	root := fixture(t)
+	dir := t.TempDir()
+	deep := filepath.Join(dir, "nested")
+	if err := os.Mkdir(deep, 0755); err != nil {
+		t.Fatal(err)
+	}
+	direct := filepath.Join(dir, "direct")
+	if err := os.Symlink(root, direct); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink(filepath.Join("..", "direct"), filepath.Join(deep, "relative")); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "parent")
+	if err := os.Symlink(deep, link); err != nil {
+		t.Fatal(err)
+	}
+	got, err := followSourceLinks(filepath.Join(link, "relative"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("resolved to %q, want %q", got, want)
+	}
+}
+
+func TestFollowSourceLinksLimit(t *testing.T) {
+	dir := t.TempDir()
+	first, second := filepath.Join(dir, "first"), filepath.Join(dir, "second")
+	if err := os.Symlink(second, first); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink(first, second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := followSourceLinks(first); err == nil || !strings.Contains(err.Error(), "too many links") {
+		t.Fatalf("expected a link limit error, got %v", err)
+	}
+}

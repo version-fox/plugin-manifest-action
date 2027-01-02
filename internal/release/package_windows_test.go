@@ -66,3 +66,99 @@ func TestBuildRejectsWindowsRuntimeJunction(t *testing.T) {
 		t.Fatalf("invalid source created output directory: %v", err)
 	}
 }
+
+// A file-type symlink to a directory differs from a normal Go directory
+// symlink, particularly when reached through a junction.
+func createFileSymlink(t *testing.T, link, target string) {
+	t.Helper()
+	cmd := exec.Command("cmd.exe", "/d", "/c", "mklink", link, target)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("create file symlink: %v: %s", err, output)
+	}
+	t.Cleanup(func() {
+		if err := os.Remove(link); err != nil {
+			t.Errorf("remove symlink: %v", err)
+		}
+	})
+}
+
+func TestBuildThroughWindowsFileSymlink(t *testing.T) {
+	root := fixture(t)
+	dir := t.TempDir()
+	deep := filepath.Join(dir, "a", "b")
+	if err := os.MkdirAll(deep, 0755); err != nil {
+		t.Fatal(err)
+	}
+	direct := filepath.Join(dir, "direct")
+	createFileSymlink(t, direct, root)
+	chain := filepath.Join(dir, "chain")
+	createFileSymlink(t, chain, direct)
+	rooted := filepath.Join(dir, "rooted")
+	createFileSymlink(t, rooted, strings.TrimPrefix(direct, filepath.VolumeName(direct)))
+	createFileSymlink(t, filepath.Join(deep, "relative"), `..\..\direct`)
+	parent := filepath.Join(t.TempDir(), "parent")
+	createJunction(t, parent, dir)
+	shortcut := filepath.Join(dir, "shortcut")
+	createJunction(t, shortcut, deep)
+	for name, source := range map[string]string{
+		"direct":                   direct,
+		"chain":                    chain,
+		"behind junction":          filepath.Join(parent, "direct"),
+		"chain behind junction":    filepath.Join(parent, "chain"),
+		"rooted behind junction":   filepath.Join(parent, "rooted"),
+		"relative behind junction": filepath.Join(shortcut, "relative"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertSamePluginBundle(t, source, root)
+		})
+	}
+}
+
+func TestBuildReportsWindowsLinkLoop(t *testing.T) {
+	dir := t.TempDir()
+	first, second := filepath.Join(dir, "first"), filepath.Join(dir, "second")
+	createFileSymlink(t, first, second)
+	createFileSymlink(t, second, first)
+	out := filepath.Join(t.TempDir(), "dist")
+	if _, err := Build(first, out, "version-fox/vfox-example", ""); err == nil {
+		t.Fatal("expected a link loop to fail")
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatalf("link loop created output directory: %v", err)
+	}
+}
+
+// TestBuildThroughWindowsMountPoint uses a temporary mount directory on the
+// test volume; cleanup removes only the mount, never the volume contents.
+func TestBuildThroughWindowsMountPoint(t *testing.T) {
+	root := fixture(t)
+	drive := filepath.VolumeName(root)
+	if len(drive) != 2 || drive[1] != ':' {
+		t.Skip("temporary directory is not on a drive letter")
+	}
+	volume, err := exec.Command("mountvol", drive+`\`, "/L").Output()
+	if err != nil {
+		t.Skipf("cannot inspect the test volume: %v", err)
+	}
+	mount, err := os.MkdirTemp("", "plugin-test-mount-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Never recursively remove this directory: if mount cleanup fails, it
+	// may still refer to the entire test volume.
+	t.Cleanup(func() {
+		if err := os.Remove(mount); err != nil {
+			t.Errorf("remove empty mount directory: %v", err)
+		}
+	})
+	cmd := exec.Command("mountvol", mount, strings.TrimSpace(string(volume)))
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("mounting the test volume requires privileges: %s", output)
+	}
+	t.Cleanup(func() {
+		if output, err := exec.Command("mountvol", mount, "/D").CombinedOutput(); err != nil {
+			t.Errorf("remove mount point: %v: %s", err, output)
+		}
+	})
+	assertSamePluginBundle(t, filepath.Join(mount, strings.TrimPrefix(root, drive)), root)
+}

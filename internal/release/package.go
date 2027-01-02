@@ -28,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -230,6 +231,47 @@ type Bundle struct {
 	DownloadURL string
 }
 
+// followSourceLinks resolves link targets from their actual parent, including
+// links reached through an intermediary junction. Keep volume mount points
+// as paths: a Volume{GUID} device path is not usable by os.DirFS.
+func followSourceLinks(path string) (string, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	separator := string(filepath.Separator)
+	volume := filepath.VolumeName(absolute)
+	resolved := volume + separator
+	rest := strings.Split(absolute[len(volume):], separator)
+	for links := 0; len(rest) > 0; {
+		part := rest[0]
+		rest = rest[1:]
+		if part == "" {
+			continue
+		}
+		next := filepath.Join(resolved, part)
+		target, err := os.Readlink(next)
+		if err != nil || (runtime.GOOS == "windows" && strings.HasPrefix(strings.ToLower(target), `\\?\volume{`)) {
+			resolved = next
+			continue
+		}
+		links++
+		if links > 255 {
+			return "", fmt.Errorf("too many links in %s", path)
+		}
+		if strings.HasPrefix(filepath.FromSlash(target), separator) && filepath.VolumeName(target) == "" {
+			target = filepath.VolumeName(resolved) + target
+		} else if !filepath.IsAbs(target) {
+			target = filepath.Join(resolved, target)
+		}
+		target = filepath.Clean(target)
+		volume = filepath.VolumeName(target)
+		resolved = volume + separator
+		rest = append(strings.Split(target[len(volume):], separator), rest...)
+	}
+	return resolved, nil
+}
+
 func Build(root, out, repository, version string) (*Bundle, error) {
 	if !repositoryName.MatchString(repository) {
 		return nil, fmt.Errorf("invalid owner/repository: %q", repository)
@@ -239,6 +281,12 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 	// Metadata validation and the walk below still require an accessible source.
 	if resolved, err := filepath.EvalSymlinks(root); err == nil {
 		root = resolved
+	} else if runtime.GOOS == "windows" {
+		// EvalSymlinks can fail for a file-type symlink behind a junction.
+		// Resolve the source path component by component before opening DirFS.
+		if resolved, err := followSourceLinks(root); err == nil {
+			root = resolved
+		}
 	}
 	metadata, err := ReadMetadata(root)
 	if err != nil {
