@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -137,6 +138,60 @@ func hasTag(root, ref string) (bool, error) {
 		return false, nil
 	}
 	return false, err
+}
+
+// outsideGit starts the message for a directory without a repository. A broken .git
+// file gives "not a git repository: <path>", and other failures have other messages.
+const outsideGit = "fatal: not a git repository (or any "
+
+// gitIndex lists the index entries below root, with paths relative to root. The
+// list is empty when Git finds no repository or is not installed.
+func gitIndex(root string) ([]byte, error) {
+	cmd := exec.Command("git", "ls-files", "--stage", "-z")
+	cmd.Dir = root
+	cmd.Env = append(cmd.Environ(), "LC_ALL=C") // keep outsideGit untranslated
+	out, err := cmd.Output()
+	if err == nil {
+		return out, nil
+	}
+	outside := errors.Is(err, exec.ErrNotFound)
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		message := strings.TrimSpace(string(exitErr.Stderr))
+		outside = strings.Contains("\n"+message, "\n"+outsideGit)
+		err = fmt.Errorf("%w: %s", err, message)
+	}
+	if outside {
+		// Git skips a damaged .git directory, and without Git nothing can read a
+		// valid one. Neither makes this a source without a repository.
+		if _, statErr := os.Lstat(filepath.Join(root, ".git")); errors.Is(statErr, fs.ErrNotExist) {
+			return nil, nil
+		}
+	}
+	return nil, err
+}
+
+// rejectCommittedSymlinks reads file types from the index. With core.symlinks=false,
+// a committed symlink is checked out as an ordinary file holding its target path,
+// which the filesystem cannot tell apart from a regular file.
+func rejectCommittedSymlinks(root string) error {
+	out, err := gitIndex(root)
+	if err != nil {
+		return fmt.Errorf("read Git index: %w", err)
+	}
+	for _, entry := range strings.Split(string(out), "\x00") {
+		if entry == "" {
+			continue
+		}
+		info, path, ok := strings.Cut(entry, "\t")
+		if !ok {
+			return fmt.Errorf("unexpected git ls-files entry %q", entry)
+		}
+		if strings.HasPrefix(info, "120000 ") && packaged(path) {
+			return fmt.Errorf("runtime file %q is a symlink in the Git index", path)
+		}
+	}
+	return nil
 }
 
 type Snapshot struct {

@@ -237,6 +237,9 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 	if !repositoryName.MatchString(repository) {
 		return nil, fmt.Errorf("invalid owner/repository: %q", repository)
 	}
+	if err := rejectCommittedSymlinks(root); err != nil {
+		return nil, err
+	}
 	metadata, err := ReadMetadata(root)
 	if err != nil {
 		return nil, err
@@ -270,8 +273,7 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 		if rel == "." {
 			return nil
 		}
-		included := rel == "metadata.lua" || rel == "LICENSE" || rel == "LICENSE.md" || rel == "LICENSE.txt" || rel == "hooks" || rel == "lib" || rel == "bin" || strings.HasPrefix(rel, "hooks/") || strings.HasPrefix(rel, "lib/") || strings.HasPrefix(rel, "bin/")
-		if !included {
+		if !packaged(rel) {
 			if entry.IsDir() {
 				return filepath.SkipDir
 			}
@@ -373,6 +375,16 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 		return nil, err
 	}
 	return bundle, nil
+}
+
+// packaged reports whether a slash-separated path below the plugin root belongs in
+// the package.
+func packaged(rel string) bool {
+	switch rel {
+	case "metadata.lua", "LICENSE", "LICENSE.md", "LICENSE.txt", "hooks", "lib", "bin":
+		return true
+	}
+	return strings.HasPrefix(rel, "hooks/") || strings.HasPrefix(rel, "lib/") || strings.HasPrefix(rel, "bin/")
 }
 
 func requiredMethod(path string) string {
