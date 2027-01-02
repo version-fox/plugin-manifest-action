@@ -76,6 +76,23 @@ func TestBuildKeepsNonUTF8DirectoryName(t *testing.T) {
 	assertPluginArchiveMember(t, root, "lib/caf\xe9/a.lua", contents)
 }
 
+// Backslashes and colons are ordinary characters in names outside Windows.
+func TestBuildKeepsBackslashAndColonNames(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not allow these names")
+	}
+	root := fixture(t)
+	dir := filepath.Join(root, "lib", `a\b:c`)
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	const contents = "return {}\n"
+	if err := os.WriteFile(filepath.Join(dir, "a.lua"), []byte(contents), 0644); err != nil {
+		t.Fatal(err)
+	}
+	assertPluginArchiveMember(t, root, `lib/a\b:c/a.lua`, contents)
+}
+
 func TestSourceFSRejectsNULByte(t *testing.T) {
 	source := sourceFS(fixture(t))
 	if f, err := source.Open("lib/invalid\x00name"); !errors.Is(err, fs.ErrInvalid) {
