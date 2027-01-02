@@ -20,6 +20,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -214,6 +215,102 @@ func TestValidationRejectsBrokenPlugin(t *testing.T) {
 				t.Fatal("invalid plugin accepted")
 			}
 		})
+	}
+}
+
+func TestBuildRejectsCaseVariantHooks(t *testing.T) {
+	root := fixture(t)
+	// Rename through a distinct intermediate name: case-only renames are
+	// not guaranteed to update the stored spelling on every filesystem.
+	hooks := filepath.Join(root, "hooks")
+	temporary := filepath.Join(root, "hook-rename")
+	if err := os.Rename(hooks, temporary); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(temporary, filepath.Join(root, "Hooks")); err != nil {
+		t.Fatal(err)
+	}
+	// On a case-insensitive filesystem the initial hook stat succeeds, so
+	// this exercises the archive's exact-name guard. On a case-sensitive
+	// filesystem the earlier required-hook check must reject it instead.
+	want := "required runtime file hooks/available.lua is missing from package"
+	if _, err := os.Stat(filepath.Join(hooks, "available.lua")); os.IsNotExist(err) {
+		want = "required hook hooks/available.lua is missing"
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "dist")
+	if _, err := Build(root, out, "version-fox/vfox-example", ""); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("expected %q, got %v", want, err)
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatalf("invalid source created output directory: %v", err)
+	}
+}
+
+func TestBuildThroughLinkedSource(t *testing.T) {
+	root := fixture(t)
+	dir := t.TempDir()
+	link := filepath.Join(dir, "plugin-link")
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	chain := filepath.Join(dir, "chain")
+	if err := os.Symlink(link, chain); err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(dir, "parent-link")
+	if err := os.Symlink(filepath.Dir(root), parent); err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []string{link, chain, filepath.Join(parent, filepath.Base(root))} {
+		t.Run(filepath.Base(source), func(t *testing.T) {
+			assertSamePluginBundle(t, source, root)
+		})
+	}
+}
+
+func assertSamePluginBundle(t *testing.T, source, root string) {
+	t.Helper()
+	actual, err := Build(source, t.TempDir(), "version-fox/vfox-example", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected, err := Build(root, t.TempDir(), "version-fox/vfox-example", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range [][2]string{{actual.Archive, expected.Archive}, {actual.Manifest, expected.Manifest}} {
+		a, err := os.ReadFile(pair[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(pair[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(a, b) {
+			t.Errorf("linked source changed %s", filepath.Base(pair[0]))
+		}
+	}
+}
+
+func TestBuildThroughLinkedSourceStillRejectsRuntimeLink(t *testing.T) {
+	root := fixture(t)
+	link := filepath.Join(t.TempDir(), "plugin-link")
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "metadata.lua"), filepath.Join(root, "lib/link.lua")); err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if _, err := Build(link, out, "version-fox/vfox-example", ""); err == nil {
+		t.Fatal("runtime symlink accepted through linked source")
+	}
+	entries, err := os.ReadDir(out)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("invalid source produced artifacts: %v, %v", entries, err)
 	}
 }
 
@@ -504,7 +601,7 @@ func TestBuildReportsUnreadableSubmodule(t *testing.T) {
 		t.Skipf("cannot create a symlink: %v", err)
 	}
 	_, err := Build(root, t.TempDir(), "version-fox/vfox-example", "1.0.0")
-	if err == nil || !strings.Contains(err.Error(), link) {
+	if err == nil || !strings.Contains(err.Error(), filepath.Join("bin", "sub", ".git")) {
 		t.Fatalf("expected a stat error for %s, got %v", link, err)
 	}
 }
@@ -617,5 +714,92 @@ func TestBuildIncludesRuntimeBinaries(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Fatalf("runtime helpers are missing from plugin archive: %v", want)
+	}
+}
+
+func TestFollowSourceLinksRelativeTarget(t *testing.T) {
+	root := fixture(t)
+	dir := t.TempDir()
+	deep := filepath.Join(dir, "nested")
+	if err := os.Mkdir(deep, 0755); err != nil {
+		t.Fatal(err)
+	}
+	direct := filepath.Join(dir, "direct")
+	if err := os.Symlink(root, direct); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink(filepath.Join("..", "direct"), filepath.Join(deep, "relative")); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "parent")
+	if err := os.Symlink(deep, link); err != nil {
+		t.Fatal(err)
+	}
+	got, err := followSourceLinks(filepath.Join(link, "relative"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// EvalSymlinks expands Windows short names. Compare directory identity.
+	gotInfo, err := os.Stat(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantInfo, err := os.Stat(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(gotInfo, wantInfo) {
+		t.Fatalf("resolved to %q, want %q", got, want)
+	}
+}
+
+func TestSourceFSOpen(t *testing.T) {
+	root := fixture(t)
+	source := sourceFS(root)
+	for _, name := range []string{".", "hooks/available.lua"} {
+		t.Run(name, func(t *testing.T) {
+			f, err := source.Open(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			got, err := f.Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := os.Stat(filepath.Join(root, filepath.FromSlash(name)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !os.SameFile(got, want) {
+				t.Fatalf("wrong file for %q", name)
+			}
+		})
+	}
+	for _, name := range []string{"", "..", "../outside", "hooks/../metadata.lua", "/abs", "hooks//available.lua", "hooks/."} {
+		if f, err := source.Open(name); !errors.Is(err, fs.ErrInvalid) {
+			if f != nil {
+				f.Close()
+			}
+			t.Errorf("Open(%q) = %v, want invalid path", name, err)
+		}
+	}
+}
+
+func TestFollowSourceLinksLimit(t *testing.T) {
+	dir := t.TempDir()
+	first, second := filepath.Join(dir, "first"), filepath.Join(dir, "second")
+	if err := os.Symlink(second, first); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink(first, second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := followSourceLinks(first); err == nil || !strings.Contains(err.Error(), "too many links") {
+		t.Fatalf("expected a link limit error, got %v", err)
 	}
 }

@@ -26,8 +26,11 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -233,9 +236,82 @@ type Bundle struct {
 	DownloadURL string
 }
 
+// followSourceLinks resolves link targets from their actual parent, including
+// links reached through an intermediary junction. Keep volume mount points
+// as paths because Git cannot enter a volume root by its GUID path.
+func followSourceLinks(path string) (string, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	separator := string(filepath.Separator)
+	volume := filepath.VolumeName(absolute)
+	resolved := volume + separator
+	rest := strings.Split(absolute[len(volume):], separator)
+	for links := 0; len(rest) > 0; {
+		part := rest[0]
+		rest = rest[1:]
+		if part == "" {
+			continue
+		}
+		next := filepath.Join(resolved, part)
+		target, err := os.Readlink(next)
+		// Preserve volume mounts, not links to subdirectories on those volumes.
+		if err != nil || (runtime.GOOS == "windows" && strings.HasPrefix(strings.ToLower(target), `\\?\volume{`) &&
+			strings.TrimSuffix(target, separator) == filepath.VolumeName(target)) {
+			resolved = next
+			continue
+		}
+		links++
+		if links > 255 {
+			return "", fmt.Errorf("too many links in %s", path)
+		}
+		if strings.HasPrefix(filepath.FromSlash(target), separator) && filepath.VolumeName(target) == "" {
+			target = filepath.VolumeName(resolved) + target
+		} else if !filepath.IsAbs(target) {
+			target = filepath.Join(resolved, target)
+		}
+		target = filepath.Clean(target)
+		volume = filepath.VolumeName(target)
+		resolved = volume + separator
+		rest = append(strings.Split(target[len(volume):], separator), rest...)
+	}
+	return resolved, nil
+}
+
+// sourceFS opens the root directly; os.DirFS appends a dot component that
+// Windows rejects in a volume GUID path. The walk must also accept existing
+// directory names that filepath.Localize rejects (non-UTF-8 names on Unix
+// and reserved names on Windows), while excluding nonlocal paths.
+type sourceFS string
+
+func (root sourceFS) Open(name string) (fs.File, error) {
+	// Names come from the internal directory walk, not from external input.
+	if name != path.Clean(name) || path.IsAbs(name) || name == ".." || strings.HasPrefix(name, "../") ||
+		strings.ContainsRune(name, 0) || (runtime.GOOS == "windows" && strings.ContainsAny(name, `\:`)) {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
+	}
+	if name == "." {
+		return os.Open(string(root))
+	}
+	return os.Open(filepath.Join(string(root), filepath.FromSlash(name)))
+}
+
 func Build(root, out, repository, version string) (*Bundle, error) {
 	if !repositoryName.MatchString(repository) {
 		return nil, fmt.Errorf("invalid owner/repository: %q", repository)
+	}
+	// Resolve source links when possible (including chained symlinks).
+	// Windows junction paths may be accessible even when resolution fails.
+	// Metadata validation and the walk below still require an accessible source.
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	} else if runtime.GOOS == "windows" {
+		// EvalSymlinks can fail for a file-type symlink behind a junction.
+		// Resolve the source path component by component before walking it.
+		if resolved, err := followSourceLinks(root); err == nil {
+			root = resolved
+		}
 	}
 	metadata, err := ReadMetadata(root)
 	if err != nil {
@@ -258,15 +334,12 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 		}
 	}
 	var files []string
-	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+	// Stat the source root without following links encountered
+	// within the runtime files. The callback receives slash-separated paths.
+	err = fs.WalkDir(sourceFS(root), ".", func(rel string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
 		if rel == "." {
 			return nil
 		}
@@ -295,6 +368,14 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 	})
 	if err != nil {
 		return nil, err
+	}
+	// Metadata and hook validation above follows directory links. Ensure the
+	// actual archive will contain their exact names, even on case-insensitive
+	// filesystems where a differently cased hook could pass validation.
+	for _, name := range []string{"metadata.lua", "hooks/available.lua", "hooks/pre_install.lua", "hooks/env_keys.lua"} {
+		if !slices.Contains(files, name) {
+			return nil, fmt.Errorf("required runtime file %s is missing from package", name)
+		}
 	}
 	sort.Strings(files)
 	state := lua.NewState()
