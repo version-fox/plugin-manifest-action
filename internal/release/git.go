@@ -20,9 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -42,6 +40,38 @@ func command(dir, program string, args ...string) ([]byte, error) {
 func git(root string, args ...string) (string, error) {
 	out, err := command(root, "git", args...)
 	return strings.TrimSpace(string(out)), err
+}
+
+// indexedBinExecutables recovers the execute bit missing from Windows checkouts.
+// A source archive or a machine without Git can still use the file modes on disk.
+func indexedBinExecutables(root string) (map[string]bool, error) {
+	executable := make(map[string]bool)
+	cmd := exec.Command("git", "ls-files", "--stage", "-z", "--", "bin")
+	cmd.Dir = root
+	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		// Let Git resolve links and junctions. Discovery stops at the root
+		// or a mount point. A refused checkout also exits 128, but with a
+		// different diagnostic that must reach the caller.
+		var exit *exec.ExitError
+		if errors.Is(err, exec.ErrNotFound) || (errors.As(err, &exit) && exit.ExitCode() == 128 &&
+			regexp.MustCompile(`(?m)^fatal: not a git repository \(or any `).Match(stderr.Bytes())) {
+			return executable, nil
+		}
+		return nil, fmt.Errorf("git ls-files: %w: %s", err, bytes.TrimSpace(stderr.Bytes()))
+	}
+	// Records are "mode object stage<TAB>path<NUL>". Only use stage zero,
+	// never one side of an unresolved merge.
+	for entry := range strings.SplitSeq(string(out), "\x00") {
+		meta, path, ok := strings.Cut(entry, "\t")
+		if ok && strings.HasPrefix(meta, "100755 ") && strings.HasSuffix(meta, " 0") {
+			executable[path] = true
+		}
+	}
+	return executable, nil
 }
 
 func hasTag(root, ref string) (bool, error) {
@@ -133,7 +163,9 @@ func Prepare(request Request) (*Snapshot, error) {
 			if len(fields) != 2 || fields[1] != source || changed != "metadata.lua" {
 				return nil, fmt.Errorf("tag v%s already belongs to different source; choose a new version", request.Version)
 			}
-			original, err := os.ReadFile(filepath.Join(request.Root, "metadata.lua"))
+			// Compare both blobs as committed. The checkout may have
+			// different line endings because of core.autocrlf.
+			original, err := command(request.Root, "git", "show", source+":metadata.lua")
 			if err != nil {
 				return nil, err
 			}

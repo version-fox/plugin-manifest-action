@@ -72,7 +72,10 @@ tag 发布不会修改标签中的源码。
 - 仓库根目录包含 `stylua.toml` 时，公共检查额外使用固定版本 StyLua 2.5.2
   验证代码格式。没有这个文件的仓库保持原检查范围。模板提供 Lua 5.1 配置；
   已有仓库可先配置、格式化，再一次性提交以接入。格式检查只读，不自动提交修改。
-- ZIP 文件顺序、时间戳和权限规范化；`bin/` 中的可执行文件保留可执行权限。
+- ZIP 文件顺序、时间戳和权限规范化。`bin/` 下的文件只要在磁盘或 Git 索引中有执行权限，
+  打包时就会保留该权限，因此在 Windows 上检出后也能正确打包。对于有合并冲突的文件、
+  解压后的源码或没有安装 Git 的环境，只看磁盘上的权限。如果 Git 无法读取仓库的索引，
+  打包会失败并显示 Git 的错误信息。
   相同源码和工具链产生相同附件。
 - metadata、tag、文件名和 manifest 的版本必须一致，manifest 包含 ZIP 的 SHA-256。
 
@@ -158,6 +161,11 @@ VFOX_TEST_GITHUB_REPOSITORY=version-fox/vfox-nodejs \
 根目录 [action.yml](action.yml) 保持原实现，兼容仍使用
 `uses: version-fox/plugin-manifest-action@main` 的现有仓库。
 它不会自动获得新版 workflow 的版本更新、确定性打包和重试保证。
+
+打标签前，请将 `metadata.lua` 中的 `PLUGIN.version` 设为与 `version` 输入相同的值
+（例如，标签为 `v1.2.3` 时，两者都应为 `1.2.3`）。原有 Action 不会检查两者是否一致。
+生成 `manifest.json` 时，`version` 取自 `PLUGIN.version`，而 `downloadUrl` 根据输入值生成。
+
 本次迁移通过上面的 reusable workflow 使用新实现，避免改变未迁移仓库的行为。
 
 ## 许可证

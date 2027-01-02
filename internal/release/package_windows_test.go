@@ -17,6 +17,8 @@
 package release
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -160,5 +162,61 @@ func TestBuildThroughWindowsMountPoint(t *testing.T) {
 			t.Errorf("remove mount point: %v: %s", err, output)
 		}
 	})
-	assertSamePluginBundle(t, filepath.Join(mount, strings.TrimPrefix(root, drive)), root)
+	source := filepath.Join(mount, strings.TrimPrefix(root, drive))
+	resolved, err := followSourceLinks(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(strings.ToLower(resolved), `\\?\volume{`) {
+		t.Fatalf("mount point was replaced by its volume name: %s", resolved)
+	}
+	assertSamePluginBundle(t, source, root)
+}
+
+// A volume GUID path can identify a subdirectory without being a mount root.
+func TestBuildThroughWindowsVolumePathSymlink(t *testing.T) {
+	root := fixture(t)
+	drive := filepath.VolumeName(root)
+	if len(drive) != 2 || drive[1] != ':' {
+		t.Skip("temporary directory is not on a drive letter")
+	}
+	output, err := exec.Command("mountvol", drive+`\`, "/L").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := strings.TrimSpace(string(output)) + strings.TrimPrefix(root, drive+`\`)
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file")
+	createFileSymlink(t, file, target)
+	directory := filepath.Join(dir, "directory")
+	cmd := exec.Command("cmd.exe", "/d", "/c", "mklink", "/D", directory, target)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("create directory symlink: %v: %s", err, output)
+	}
+	t.Cleanup(func() {
+		if err := os.Remove(directory); err != nil {
+			t.Errorf("remove symlink: %v", err)
+		}
+	})
+	parent := filepath.Join(t.TempDir(), "parent")
+	createJunction(t, parent, dir)
+	for name, source := range map[string]string{
+		"file": file, "directory": directory,
+		"file behind junction":      filepath.Join(parent, "file"),
+		"directory behind junction": filepath.Join(parent, "directory"),
+	} {
+		t.Run(name, func(t *testing.T) { assertSamePluginBundle(t, source, root) })
+	}
+}
+
+func TestSourceFSRejectsWindowsPaths(t *testing.T) {
+	source := sourceFS(fixture(t))
+	for _, name := range []string{`..\outside`, `C:relative`, `C:\absolute`, `hooks\available.lua`, "NUL", "metadata.lua:stream"} {
+		if f, err := source.Open(name); !errors.Is(err, fs.ErrInvalid) {
+			if f != nil {
+				f.Close()
+			}
+			t.Errorf("Open(%q) = %v, want invalid path", name, err)
+		}
+	}
 }

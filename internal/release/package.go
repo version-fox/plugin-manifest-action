@@ -233,7 +233,7 @@ type Bundle struct {
 
 // followSourceLinks resolves link targets from their actual parent, including
 // links reached through an intermediary junction. Keep volume mount points
-// as paths: a Volume{GUID} device path is not usable by os.DirFS.
+// as paths because Git cannot enter a volume root by its GUID path.
 func followSourceLinks(path string) (string, error) {
 	absolute, err := filepath.Abs(path)
 	if err != nil {
@@ -251,7 +251,9 @@ func followSourceLinks(path string) (string, error) {
 		}
 		next := filepath.Join(resolved, part)
 		target, err := os.Readlink(next)
-		if err != nil || (runtime.GOOS == "windows" && strings.HasPrefix(strings.ToLower(target), `\\?\volume{`)) {
+		// Preserve volume mounts, not links to subdirectories on those volumes.
+		if err != nil || (runtime.GOOS == "windows" && strings.HasPrefix(strings.ToLower(target), `\\?\volume{`) &&
+			strings.TrimSuffix(target, separator) == filepath.VolumeName(target)) {
 			resolved = next
 			continue
 		}
@@ -272,6 +274,22 @@ func followSourceLinks(path string) (string, error) {
 	return resolved, nil
 }
 
+// sourceFS opens the root directly; os.DirFS appends a dot component that
+// Windows rejects in a volume GUID path. Localize preserves the fs.FS path
+// contract, including rejecting platform-specific separators and device names.
+type sourceFS string
+
+func (root sourceFS) Open(name string) (fs.File, error) {
+	local, err := filepath.Localize(name)
+	if err != nil {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
+	}
+	if name == "." {
+		return os.Open(string(root))
+	}
+	return os.Open(filepath.Join(string(root), local))
+}
+
 func Build(root, out, repository, version string) (*Bundle, error) {
 	if !repositoryName.MatchString(repository) {
 		return nil, fmt.Errorf("invalid owner/repository: %q", repository)
@@ -283,7 +301,7 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 		root = resolved
 	} else if runtime.GOOS == "windows" {
 		// EvalSymlinks can fail for a file-type symlink behind a junction.
-		// Resolve the source path component by component before opening DirFS.
+		// Resolve the source path component by component before walking it.
 		if resolved, err := followSourceLinks(root); err == nil {
 			root = resolved
 		}
@@ -309,9 +327,9 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 		}
 	}
 	var files []string
-	// Stat the source root through DirFS without following links encountered
+	// Stat the source root without following links encountered
 	// within the runtime files. The callback receives slash-separated paths.
-	err = fs.WalkDir(os.DirFS(root), ".", func(rel string, entry fs.DirEntry, walkErr error) error {
+	err = fs.WalkDir(sourceFS(root), ".", func(rel string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -350,17 +368,19 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 	defer state.Close()
 	var buffer bytes.Buffer
 	writer := zip.NewWriter(&buffer)
+	var indexed map[string]bool
 	for _, name := range files {
 		data, err := os.ReadFile(filepath.Join(root, name))
 		if err != nil {
 			return nil, err
 		}
 		if strings.HasSuffix(name, ".lua") {
-			if _, err := state.Load(bytes.NewReader(data), name); err != nil {
+			source := luaFileSource(data)
+			if _, err := state.Load(bytes.NewReader(source), name); err != nil {
 				return nil, fmt.Errorf("Lua syntax in %s: %w", name, err)
 			}
 			if method := requiredMethod(name); method != "" {
-				statements, err := parse.Parse(bytes.NewReader(data), name)
+				statements, err := parse.Parse(bytes.NewReader(source), name)
 				if err != nil {
 					return nil, err
 				}
@@ -376,7 +396,13 @@ func Build(root, out, repository, version string) (*Bundle, error) {
 			if err != nil {
 				return nil, err
 			}
-			if info.Mode().Perm()&0111 != 0 {
+			if indexed == nil {
+				indexed, err = indexedBinExecutables(root)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if info.Mode().Perm()&0111 != 0 || indexed[name] {
 				header.SetMode(0755)
 			}
 		}
@@ -427,6 +453,19 @@ func requiredMethod(path string) string {
 	default:
 		return ""
 	}
+}
+
+// luaFileSource mirrors GopherLua's LoadFile without rereading the file.
+// After a leading '#' line it unreads one byte: the newline (preserving
+// line numbers), or the final byte if the file ends without a newline.
+func luaFileSource(data []byte) []byte {
+	if len(data) == 0 || data[0] != '#' {
+		return data
+	}
+	if i := bytes.IndexByte(data, '\n'); i >= 0 {
+		return data[i:]
+	}
+	return data[len(data)-1:]
 }
 
 func pluginAttribute(expr ast.Expr, method string) bool {

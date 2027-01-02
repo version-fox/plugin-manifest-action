@@ -62,7 +62,11 @@ automatically. Dependabot is not required for callers following `@v1`.
   `LICENSE.md`, or `LICENSE.txt`. Put runtime data under `lib/` and helpers under
   `bin/`. Other root files are excluded. Symlinks are rejected.
 - ZIP ordering, timestamps, and permissions are normalized. Executable helpers
-  under `bin/` retain executable permissions. Manifests include the ZIP's SHA-256.
+  under `bin/` keep their execute bit if set on disk or in the Git index.
+  This preserves executable helpers in Windows checkouts. Unmerged files,
+  unpacked sources and machines without Git use the mode on disk. If Git
+  cannot read a checkout's index, packaging fails with the Git error.
+  Manifests include the ZIP's SHA-256.
 - Checks load metadata and validate Lua syntax and required hooks. They do not
   execute lifecycle hooks or install SDKs, and do not replace behavior tests.
 
@@ -115,6 +119,12 @@ The root [action.yml](action.yml), used through
 `uses: version-fox/plugin-manifest-action@main`, retains its old implementation for
 compatibility. It still uses Lua/LuaRocks and does not automatically gain the new
 workflow's version commits, deterministic packaging, or retry guarantees.
+
+Before tagging, set `PLUGIN.version` in `metadata.lua` to the same value as the
+`version` input (for example, `1.2.3` for tag `v1.2.3`). The legacy Action
+doesn't check that they match. In `manifest.json` it takes `version` from
+`PLUGIN.version` but builds `downloadUrl` from the input.
+
 Migrate to the reusable workflow example to use the new implementation. Changing
 only the version suffix on the root Action does not perform this migration.
 
